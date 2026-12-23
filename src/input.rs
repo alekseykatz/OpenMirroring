@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use crate::net::hid::{Button, Command, Press, Queued};
+use crate::net::hid::{Button, Command, Place, Press, Queued};
 
 pub const CTRL: u8 = 1;
 pub const SHIFT: u8 = 2;
@@ -23,7 +23,8 @@ struct Touch {
     /// Where the mouse was, in the window.
     origin: (f32, f32),
     moved: bool,
-    last: Option<Instant>,
+    /// The last move, which may still be waiting to be sent.
+    lead: Option<Place>,
     sent: (f64, f64),
     start: (f64, f64),
 }
@@ -82,6 +83,7 @@ impl Input {
     pub fn point(&mut self, position: (f64, f64), cursor: (f32, f32)) {
         self.position = position;
         self.cursor = cursor;
+        let place = self.place(position);
         let Some(touch) = &mut self.touch else { return };
         if !touch.moved {
             // A tap with a trembling hand is still a tap.
@@ -90,17 +92,21 @@ impl Input {
             }
             touch.moved = true;
         }
-        if position != touch.sent && touch.last.is_none_or(|t| t.elapsed() >= Duration::from_millis(9)) {
+        if position != touch.sent {
             touch.sent = position;
-            touch.last = Some(Instant::now());
-            self.contact(true, position, Duration::ZERO);
+            // A move that still waits goes to the new place, so the finger never runs behind the mouse.
+            if !touch.lead.as_ref().is_some_and(|lead| lead.set(place)) {
+                let lead = Place::new(place);
+                touch.lead = Some(lead.clone());
+                self.out.push((Command::Move(lead), Duration::ZERO));
+            }
         }
     }
 
     pub fn press(&mut self) {
         self.part();
         if self.touch.is_none() {
-            self.touch = Some(Touch { origin: self.cursor, moved: false, last: None, sent: self.position, start: self.position });
+            self.touch = Some(Touch { origin: self.cursor, moved: false, lead: None, sent: self.position, start: self.position });
             self.contact(true, self.position, Duration::ZERO);
         }
     }

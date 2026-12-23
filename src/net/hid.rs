@@ -1,7 +1,7 @@
 //! Touches, keys and buttons. One task carries everything out in order, so nothing overtakes anything.
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use idevice::core_device::{
@@ -10,7 +10,7 @@ use idevice::core_device::{
 };
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep};
 
 use super::clipboard::{Clip, Clipboard};
 use super::grab::{self, Copied};
@@ -52,10 +52,41 @@ pub enum Press {
     Up,
 }
 
+/// Where the finger goes. It may change until it is sent.
+#[derive(Debug, Clone)]
+pub struct Place(Arc<AtomicU64>);
+
+const SENT: u64 = u64::MAX;
+
+impl Place {
+    pub fn new((x, y): (u16, u16)) -> Place {
+        Place(Arc::new(AtomicU64::new((x as u64) << 16 | y as u64)))
+    }
+
+    /// False when it was sent already.
+    pub fn set(&self, (x, y): (u16, u16)) -> bool {
+        let new = (x as u64) << 16 | y as u64;
+        self.0.try_update(Relaxed, Relaxed, |old| (old != SENT).then_some(new)).is_ok()
+    }
+
+    pub fn take(&self) -> Option<(u16, u16)> {
+        let place = self.0.swap(SENT, Relaxed);
+        (place != SENT).then_some(((place >> 16) as u16, place as u16))
+    }
+}
+
+impl PartialEq for Place {
+    fn eq(&self, other: &Place) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// The place on the screen, 0 to 65535 in both directions.
     Touch { down: bool, x: u16, y: u16 },
+    /// The finger moves there.
+    Move(Place),
     /// Two fingers, their places as above.
     Pinch { down: bool, fingers: [(u16, u16); 2] },
     /// All keys that are held now.
@@ -82,6 +113,8 @@ pub type Queued = (Command, Duration);
 
 const HOLD: Duration = Duration::from_millis(55);
 const GAP: Duration = Duration::from_millis(25);
+/// Between two moves of the finger. The phone draws 60 or 120 pictures a second, so more would bring nothing.
+const MOVE: Duration = Duration::from_millis(4);
 const CTRL: u16 = 0xE0;
 const CMD: u16 = 0xE3;
 const SPACE: u16 = 0x2C;
@@ -120,6 +153,7 @@ pub struct Worker {
     fingers: Option<[(u16, u16); 2]>,
     began: Instant,
     ended: Instant,
+    moved: Instant,
     pressed: Vec<(Button, Instant)>,
 }
 
@@ -127,6 +161,14 @@ pub struct Worker {
 fn writes(keys: &[u16]) -> bool {
     !keys.iter().any(|k| matches!(k, 0xE0 | 0xE2..=0xE4 | 0xE6 | 0xE7))
         && keys.iter().any(|k| matches!(k, 0x04..=0x27 | 0x2C..=0x38 | 0x64 | 0xE1 | 0xE5))
+}
+
+/// Tokio may wake up 16 ms late on Windows, and that could be felt under the finger.
+async fn exactly(until: Instant) {
+    let left = until.saturating_duration_since(Instant::now());
+    if !left.is_zero() {
+        let _ = tokio::task::spawn_blocking(move || std::thread::sleep(left)).await;
+    }
 }
 
 fn millis(ms: u64) -> Duration {
@@ -140,7 +182,7 @@ impl Worker {
         Worker {
             phone, clipboard, events, flags, heard, universal: None, buttons: None, keyboard: None, contact: None,
             since: 0, want: String::new(), stuck: None,
-            fingers: None, began: long_ago, ended: long_ago, pressed: Vec::new(),
+            fingers: None, began: long_ago, ended: long_ago, moved: long_ago, pressed: Vec::new(),
         }
     }
 
@@ -168,7 +210,7 @@ impl Worker {
             if self.flags.reopen.swap(false, Relaxed) {
                 self.forget();
             }
-            let touch = matches!(command, Command::Touch { .. } | Command::Pinch { .. });
+            let touch = matches!(command, Command::Touch { .. } | Command::Move(_) | Command::Pinch { .. });
             let grab = matches!(command, Command::Grab { .. } | Command::GrabBy { .. });
             let board = matches!(command, Command::Paste(_) | Command::Put(..) | Command::Take);
             let by_itself = matches!(command, Command::Put(_, true));
@@ -233,6 +275,12 @@ impl Worker {
     async fn carry_out(&mut self, command: Command) -> Res<()> {
         match command {
             Command::Touch { down, x, y } => self.touch(down, x, y).await,
+            Command::Move(place) => {
+                exactly(self.moved + MOVE).await;
+                let Some((x, y)) = place.take() else { return Ok(()) };
+                self.moved = Instant::now();
+                self.touch(true, x, y).await
+            }
             Command::Pinch { down, fingers } => self.pinch(down, fingers).await,
             Command::Keys(keys) => {
                 if writes(&keys) {
@@ -501,10 +549,10 @@ impl Worker {
         self.open().await?;
         if first {
             // Presses that waited for the connection would otherwise arrive without a pause between them.
-            sleep_until(self.ended + GAP).await;
+            exactly(self.ended + GAP).await;
         }
         if !down {
-            sleep_until(self.began + HOLD).await;
+            exactly(self.began + HOLD).await;
         }
         let state = if down { TOUCHSCREEN_STATE_CONTACT } else { TOUCHSCREEN_STATE_RELEASE };
         self.universal.as_mut().expect("opened above").send_touchscreen(state, x, y, None).await?;
@@ -528,10 +576,10 @@ impl Worker {
         }
         self.open().await?;
         if first {
-            sleep_until(self.ended + GAP).await;
+            exactly(self.ended + GAP).await;
         }
         if !down {
-            sleep_until(self.began + HOLD).await;
+            exactly(self.began + HOLD).await;
         }
         let contact = |identity: u8, (x, y): (u16, u16)| TouchscreenContact { identity, touching: down, x, y };
         let contacts = [contact(0, fingers[0]), contact(1, fingers[1])];
@@ -574,7 +622,7 @@ impl Worker {
         }
         if press != Press::Down {
             if let Some(i) = self.pressed.iter().position(|(b, _)| *b == button) {
-                sleep_until(self.pressed.remove(i).1 + HOLD).await;
+                exactly(self.pressed.remove(i).1 + HOLD).await;
             }
             client.send_button(CONSUMER, button.code(), ButtonState::Up).await?;
         }

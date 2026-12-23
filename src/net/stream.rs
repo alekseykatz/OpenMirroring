@@ -16,6 +16,8 @@ use super::phone::Phone;
 use super::rtp::{self, Assembled, Assembler};
 use super::{Fail, Res, within};
 
+/// The picture stands still after a lost packet until a complete one comes. It is asked for this often.
+const LOST: Duration = Duration::from_millis(300);
 /// Without a single packet for so long, the phone is locked, in a call or gone.
 const SILENCE: Duration = Duration::from_secs(5);
 const RESTART_PAUSE: Duration = Duration::from_secs(15);
@@ -275,7 +277,7 @@ impl Media {
                 }
                 Assembled::Picture(picture) => !self.deliver(&parts, picture),
             };
-            if ask && self.may_ask(Duration::from_millis(700)) {
+            if ask && self.may_ask(LOST) {
                 target.send(rtp::picture_loss(target.ours, target.theirs)).await;
             }
         }
@@ -367,7 +369,7 @@ impl Media {
                 }
                 let pause = now - watch.refreshed;
                 let second = Duration::from_secs(1);
-                let waiting = watch.need_key && pause >= if watch.reset { second } else { 2 * second };
+                let waiting = watch.need_key && pause >= if watch.reset { LOST } else { 2 * second };
                 let motion = watch.moving_since.is_some_and(|since| now - since >= second) && pause >= second;
                 let settled = watch.quiet_since.is_some_and(|since|
                     now - since >= Duration::from_millis(1500) && watch.refreshed < since);
