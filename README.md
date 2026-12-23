@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest/download/OpenMirroring.exe"><img src="docs/download.svg" alt="Download OpenMirroring 1.1"></a>
+  <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest"><img src="docs/download.svg" alt="Download OpenMirroring 1.1"></a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#download">Download</a> · <a href="#quick-start">Quick start</a> · <a href="#features">Features</a> · <a href="#comparison">Comparison</a> · <a href="#keyboard-shortcuts">Shortcuts</a> · <a href="#troubleshooting">Help</a> · <a href="#build-from-source">Build</a>
+  <a href="#quick-start">Quick start</a> · <a href="#features">Features</a> · <a href="#comparison">Comparison</a> · <a href="#keyboard-shortcuts">Shortcuts</a> · <a href="#troubleshooting">Help</a> · <a href="#build-from-source">Build</a>
 </p>
 
 <p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a></p>
