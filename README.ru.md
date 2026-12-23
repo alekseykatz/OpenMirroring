@@ -13,6 +13,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest/download/OpenMirroring.exe"><img src="docs/download.ru.svg" alt="Скачать OpenMirroring 1.1"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest"><img src="https://img.shields.io/badge/version-1.1-0A7AFF" alt="Версия 1.1"></a>
   <img src="https://img.shields.io/badge/Windows-x64-0078D4" alt="Windows x64">
   <img src="https://img.shields.io/badge/iOS-27%2B-5E5CE6" alt="iOS 27 или новее">
