@@ -18,6 +18,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/alekseykatz/OpenMirroring/actions/workflows/ci.yml"><img src="https://github.com/alekseykatz/OpenMirroring/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest"><img src="https://img.shields.io/badge/version-1.1-0A7AFF" alt="Version 1.1"></a>
   <img src="https://img.shields.io/badge/Windows-x64-0078D4" alt="Windows x64">
   <img src="https://img.shields.io/badge/iOS-27%2B-5E5CE6" alt="iOS 27 or later">
