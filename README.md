@@ -9,6 +9,7 @@
 
 <p align="center">
   <strong>Use your iPhone from your PC. No AirPlay.</strong><br>
+  An open source alternative to Apple's iPhone Mirroring for Windows<br>
   Wi-Fi · Sound · Mouse and keyboard control · Shared clipboard · Files · Screen recording
 </p>
 

@@ -9,6 +9,7 @@
 
 <p align="center">
   <strong>Пользуйтесь своим iPhone с компьютера. Без AirPlay.</strong><br>
+  Аналог iPhone Mirroring от Apple для Windows с открытым исходным кодом<br>
   Wi-Fi · Звук · Управление мышью и клавиатурой · Общий буфер обмена · Файлы · Запись экрана
 </p>
 
