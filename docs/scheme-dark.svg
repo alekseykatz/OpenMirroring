@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="112" viewBox="0 0 680 112" font-family="-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <g fill="#151b23" stroke="#3d444d">
+    <rect x="1" y="1" width="250" height="110" rx="16"/>
+    <rect x="429" y="1" width="250" height="110" rx="16"/>
+  </g>
+  <g fill="none" stroke="#4493f8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="25" y="33" width="26" height="46" rx="6.5"/>
+    <path d="M35 40h6"/>
+    <rect x="453" y="35" width="48" height="33" rx="5"/>
+    <path d="M477 68v9M466 78h22"/>
+    <path d="M269 56h142M278 47l-9 9 9 9M402 47l9 9-9 9"/>
+  </g>
+  <g font-size="19" font-weight="600" fill="#f0f6fc">
+    <text x="69" y="51">iPhone</text>
+    <text x="519" y="51">OpenMirroring</text>
+    <text x="340" y="40" font-size="16" text-anchor="middle">Wi-Fi</text>
+  </g>
+  <g font-size="15" fill="#9198a1">
+    <text x="69" y="75">Developer Mode</text>
+    <text x="519" y="75">Windows</text>
+  </g>
+</svg>

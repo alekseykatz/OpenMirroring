@@ -156,10 +156,12 @@ The result is `target\release\OpenMirroring.exe`.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    Phone["&nbsp;&nbsp;iPhone&nbsp;&nbsp;<br>&nbsp;&nbsp;Developer Mode&nbsp;&nbsp;"] <-->|"&nbsp;&nbsp;Wi-Fi&nbsp;&nbsp;"| App["&nbsp;&nbsp;OpenMirroring&nbsp;&nbsp;<br>&nbsp;&nbsp;Windows&nbsp;&nbsp;"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/scheme-dark.svg">
+    <img src="docs/scheme.svg" width="680" alt="iPhone in Developer Mode and OpenMirroring on Windows, connected over Wi-Fi">
+  </picture>
+</p>
 
 <p align="center">No AirPlay · No cable · No app on the phone · No cloud</p>
 
