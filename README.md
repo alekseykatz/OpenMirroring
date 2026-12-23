@@ -27,7 +27,8 @@
 
 ---
 
-![connect, pair once, use it](docs/screenshot.png)
+![connect, pair once, use it](docs/screenshot-light.png#gh-light-mode-only)
+![connect, pair once, use it](docs/screenshot.png#gh-dark-mode-only)
 
 ## features
 

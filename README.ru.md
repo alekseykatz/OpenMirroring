@@ -27,7 +27,8 @@
 
 ---
 
-![подключи, создай пару, пользуйся](docs/screenshot.ru.png)
+![подключи, создай пару, пользуйся](docs/screenshot-light.ru.png#gh-light-mode-only)
+![подключи, создай пару, пользуйся](docs/screenshot.ru.png#gh-dark-mode-only)
 
 ## что внутри
 
