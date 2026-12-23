@@ -1,4 +1,4 @@
-name: CI
+name: ci
 
 on:
   push:
@@ -10,14 +10,14 @@ permissions:
 
 jobs:
   build:
-    name: Build on Windows
+    name: build on windows
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Update Rust
+      - name: update rust
         run: rustup update stable --no-self-update
-      - name: Build
+      - name: build
         run: cargo build --release --locked
