@@ -32,6 +32,13 @@ pub struct Surface {
     visual: IDCompositionVisual,
 }
 
+/// The picture for another size of the window. Nobody sees it yet.
+pub struct Next {
+    swap: IDXGISwapChain1,
+    size: (u32, u32),
+    target: ID2D1Bitmap1,
+}
+
 /// How long a window takes to come and to go, in seconds.
 pub const COME: f32 = 0.2;
 pub const LEAVE: f32 = 0.13;
@@ -41,14 +48,7 @@ impl Surface {
         let size = Self::window(hwnd);
         unsafe {
             let device: IDXGIDevice = kit.graphics.device.cast()?;
-            let factory: IDXGIFactory2 = device.GetAdapter()?.GetParent()?;
-            let about = DXGI_SWAP_CHAIN_DESC1 {
-                Width: size.0, Height: size.1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2, Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
-            };
-            let swap = factory.CreateSwapChainForComposition(&device, &about, None)?;
+            let swap = Self::chain(&device, size)?;
             let composition: IDCompositionDevice = DCompositionCreateDevice(&device)?;
             let target = composition.CreateTargetForHwnd(hwnd, true)?;
             let visual = composition.CreateVisual()?;
@@ -57,6 +57,67 @@ impl Surface {
             composition.Commit()?;
             Ok(Surface { hwnd, swap, size, target: None, device: composition, _target: target, visual })
         }
+    }
+
+    fn chain(device: &IDXGIDevice, size: (u32, u32)) -> Result<IDXGISwapChain1> {
+        let about = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size.0, Height: size.1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2, Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
+        };
+        unsafe {
+            let factory: IDXGIFactory2 = device.GetAdapter()?.GetParent()?;
+            factory.CreateSwapChainForComposition(device, &about, None)
+        }
+    }
+
+    fn target(kit: &Kit, swap: &IDXGISwapChain1) -> Result<ID2D1Bitmap1> {
+        let about = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        unsafe {
+            let buffer: IDXGISurface = swap.GetBuffer(0)?;
+            kit.dc.CreateBitmapFromDxgiSurface(&buffer, Some(&about))
+        }
+    }
+
+    fn fill(kit: &Kit, target: &ID2D1Bitmap1, scale: f32, draw: impl FnOnce(&Painter)) -> Result<()> {
+        unsafe {
+            kit.dc.SetTarget(target);
+            kit.dc.SetDpi(96.0 * scale, 96.0 * scale);
+            kit.dc.BeginDraw();
+            kit.dc.Clear(None);
+            draw(&Painter::new(kit));
+            let result = kit.dc.EndDraw(None, None);
+            kit.dc.SetTarget(None);
+            result
+        }
+    }
+
+    /// Draws the window in another size, while the old picture is still shown.
+    pub fn prepare(&self, kit: &Kit, scale: f32, size: (u32, u32), draw: impl FnOnce(&Painter)) -> Result<Next> {
+        let swap = Self::chain(&kit.graphics.device.cast()?, size)?;
+        let target = Self::target(kit, &swap)?;
+        Self::fill(kit, &target, scale, draw)?;
+        unsafe { swap.Present(0, DXGI_PRESENT(0)) }.ok()?;
+        kit.graphics.finish();
+        Ok(Next { swap, size, target })
+    }
+
+    /// Shows what was prepared. The window is moved in between, right after Windows has drawn the screen: so its new
+    /// place and its new picture are seen for the first time together, and nothing flickers.
+    pub fn change(&mut self, next: Next, move_window: impl FnOnce()) -> Result<()> {
+        unsafe {
+            let _ = DwmFlush();
+            move_window();
+            self.visual.SetContent(&next.swap)?;
+            self.device.Commit()?;
+        }
+        (self.swap, self.size, self.target) = (next.swap, next.size, Some(next.target));
+        Ok(())
     }
 
     /// The window grows out of this place, in pixels, and becomes visible. Windows does it without drawing it again.
@@ -113,24 +174,9 @@ impl Surface {
                 self.size = size;
             }
             if self.target.is_none() {
-                let about = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                    ..Default::default()
-                };
-                let buffer: IDXGISurface = self.swap.GetBuffer(0)?;
-                self.target = Some(kit.dc.CreateBitmapFromDxgiSurface(&buffer, Some(&about))?);
+                self.target = Some(Self::target(kit, &self.swap)?);
             }
-            kit.dc.SetTarget(self.target.as_ref().expect("made above"));
-            kit.dc.SetDpi(96.0 * scale, 96.0 * scale);
-            kit.dc.BeginDraw();
-            kit.dc.Clear(None);
-            draw(&Painter::new(kit));
-            let result = kit.dc.EndDraw(None, None);
-            kit.dc.SetTarget(None);
-            result?;
+            Self::fill(kit, self.target.as_ref().expect("made above"), scale, draw)?;
             self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
             // Until Windows has shown it. Present itself does not wait for a window that is behind others.
             if wait && DwmFlush().is_err() {

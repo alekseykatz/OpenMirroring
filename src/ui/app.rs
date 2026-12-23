@@ -379,6 +379,8 @@ pub struct App {
     dirty: bool,
     /// Only the picture of the phone is new.
     fresh: bool,
+    /// The window has the size that it is meant to have.
+    placed: bool,
     kept: Option<Kept>,
     shrinker: Shrinker,
     /// The picture in the size of the window, not turned.
@@ -661,7 +663,7 @@ impl App {
             },
             press: Press::None, outside: None, grab: None, carry: None, over: false, giving: false,
             touched: Instant::now(), before: None, ghost: None, shape: Shape::Arrow, cursor: (cursor(), now), toast: None, question: None, confirmed: None,
-            drop_record: false, born: now, active: false, dirty: true, fresh: false, kept: None, shrinker: Shrinker::default(), small: None, menu: None, menu_pressed: false, tip: None,
+            drop_record: false, born: now, active: false, dirty: true, fresh: false, placed: true, kept: None, shrinker: Shrinker::default(), small: None, menu: None, menu_pressed: false, tip: None,
             tip_shown_at: None, search: None, shelf: Shelf::default(), quit: false,
             kit, config,
         };
@@ -773,10 +775,14 @@ impl App {
             RECT { left, top, right: left + side, bottom: top + side }
         };
         if window != self.window {
+            let size = |r: &RECT| (r.right - r.left, r.bottom - r.top);
+            // Another size needs another picture first, see `frame`.
+            self.placed &= size(&window) == size(&self.window) || self.surface.is_none();
             self.window = window;
-            surface::place(self.main, window);
-        }
-        self.dirty = true;
+            if self.placed {
+                surface::place(self.main, window);
+            }
+        }        self.dirty = true;
     }
 
     /// The window has come to another screen, or the screen has changed.
@@ -1001,7 +1007,9 @@ impl App {
             (self.dirty, self.fresh) = (false, false);
         }
         if self.dirty || self.fresh {
-            self.shape_window();
+            if self.placed {
+                self.shape_window();
+            }
             moving = self.morph.is_some_and(|t| motion::since(t) < MORPH)
                 || self.bar_from != self.bar_goal && motion::since(self.bar_since) < FADE;
             if !moving {
@@ -1018,9 +1026,18 @@ impl App {
             }
             self.shrink();
             if let Some(mut surface) = self.surface.take() {
-                let result = surface.draw(&self.kit, self.scale, moving, |p| self.paint(p));
-                self.surface = Some(surface);
-                self.check(result);
+                let result = if self.placed {
+                    surface.draw(&self.kit, self.scale, moving, |p| self.paint(p))
+                } else {
+                    self.placed = true;
+                    let w = self.window;
+                    let size = ((w.right - w.left).max(1) as u32, (w.bottom - w.top).max(1) as u32);
+                    surface.prepare(&self.kit, self.scale, size, |p| self.paint(p)).and_then(|next| surface.change(next, || {
+                        surface::place(self.main, w);
+                        self.shape_window();
+                    }))
+                };
+                self.surface = Some(surface);                self.check(result);
             }
             (self.dirty, self.fresh) = (moving, false);
         }
@@ -1040,7 +1057,7 @@ impl App {
 
     /// Makes the picture as small as the window shows it, once for every picture.
     fn shrink(&mut self) {
-        let still = self.state == State::Video && self.morph.is_none() && !self.resizing();
+        let still = self.state == State::Video && self.morph.is_none();
         let Some(picture) = self.picture.as_ref().filter(|_| still) else {
             self.small = None;
             return;
@@ -1096,6 +1113,9 @@ impl App {
         self.drop_picture();
         self.shelf = Shelf::default();
         (self.surface, self.kept, self.small) = (None, None, None);
+        if !std::mem::replace(&mut self.placed, true) {
+            surface::place(self.main, self.window);
+        }
         self.shrinker = Shrinker::default();
         self.kit = kit;
         self.surface = Surface::new(&self.kit, self.main).ok();
