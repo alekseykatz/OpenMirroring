@@ -10,6 +10,7 @@ pub mod reader;
 pub mod receive;
 pub mod screens;
 pub mod search;
+mod shrink;
 pub mod surface;
 pub mod tile;
 

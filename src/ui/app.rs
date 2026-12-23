@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1ImageSource};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1Geometry, ID2D1ImageSource};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
     MONITORINFO, MonitorFromPoint, RGN_OR, SetWindowRgn, ValidateRect,
@@ -34,6 +34,7 @@ use super::reader;
 use super::receive::{self, Drag};
 use super::screens::{self, Links, Look, Screen};
 use super::search::{Search, Shelf};
+use super::shrink::Shrinker;
 use super::surface::{self, Surface};
 use super::tile;
 use crate::board::{self, Pixels};
@@ -376,6 +377,12 @@ pub struct App {
     born: Instant,
     active: bool,
     dirty: bool,
+    /// Only the picture of the phone is new.
+    fresh: bool,
+    kept: Option<Kept>,
+    shrinker: Shrinker,
+    /// The picture in the size of the window, not turned.
+    small: Option<(ID2D1Bitmap1, (u32, u32))>,
 
     menu: Option<Menu>,
     menu_pressed: bool,
@@ -385,6 +392,20 @@ pub struct App {
     shelf: Shelf,
     pub quit: bool,
 }
+
+/// What stays the same while only new pictures of the phone come, and where it belongs.
+struct Kept {
+    since: Instant,
+    shape: Option<ID2D1Geometry>,
+    /// The body with its shadow.
+    under: Option<(ID2D1Bitmap1, Rect)>,
+    /// The island is in it too, because it does not lie over the picture.
+    island: bool,
+    over: Option<(ID2D1Bitmap1, Rect)>,
+}
+
+/// It is drawn anew after this time even if nothing seems to have changed.
+const KEPT: Duration = Duration::from_millis(500);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -640,7 +661,7 @@ impl App {
             },
             press: Press::None, outside: None, grab: None, carry: None, over: false, giving: false,
             touched: Instant::now(), before: None, ghost: None, shape: Shape::Arrow, cursor: (cursor(), now), toast: None, question: None, confirmed: None,
-            drop_record: false, born: now, active: false, dirty: true, menu: None, menu_pressed: false, tip: None,
+            drop_record: false, born: now, active: false, dirty: true, fresh: false, kept: None, shrinker: Shrinker::default(), small: None, menu: None, menu_pressed: false, tip: None,
             tip_shown_at: None, search: None, shelf: Shelf::default(), quit: false,
             kit, config,
         };
@@ -977,9 +998,9 @@ impl App {
         }
         let mut moving = false;
         if unsafe { IsIconic(self.main) }.as_bool() {
-            self.dirty = false;
+            (self.dirty, self.fresh) = (false, false);
         }
-        if self.dirty {
+        if self.dirty || self.fresh {
             self.shape_window();
             moving = self.morph.is_some_and(|t| motion::since(t) < MORPH)
                 || self.bar_from != self.bar_goal && motion::since(self.bar_since) < FADE;
@@ -990,12 +1011,18 @@ impl App {
                 self.bar_from = self.bar_goal;
             }
             moving |= self.follow();
+            if self.dirty || moving || self.state != State::Video {
+                self.kept = None;
+            } else if self.kept.as_ref().is_none_or(|kept| kept.since.elapsed() > KEPT) {
+                self.kept = Some(self.keep());
+            }
+            self.shrink();
             if let Some(mut surface) = self.surface.take() {
                 let result = surface.draw(&self.kit, self.scale, moving, |p| self.paint(p));
                 self.surface = Some(surface);
                 self.check(result);
             }
-            self.dirty = moving;
+            (self.dirty, self.fresh) = (moving, false);
         }
         if let Some(menu) = &mut self.menu {
             moving |= menu.frame(&self.kit, !moving);
@@ -1011,6 +1038,53 @@ impl App {
         }
     }
 
+    /// Makes the picture as small as the window shows it, once for every picture.
+    fn shrink(&mut self) {
+        let still = self.state == State::Video && self.morph.is_none() && !self.resizing();
+        let Some(picture) = self.picture.as_ref().filter(|_| still) else {
+            self.small = None;
+            return;
+        };
+        let r = self.screen_rect();
+        let mut size = ((r.w * self.scale).round() as u32, (r.h * self.scale).round() as u32);
+        if picture.rotation % 180 != 0 {
+            size = (size.1, size.0);
+        }
+        if self.small.as_ref().is_none_or(|(_, have)| *have != size) {
+            self.small = self.shrinker.run(&self.kit, picture, size).map(|image| (image, size));
+        }
+    }
+
+    /// Draws what does not change from one picture of the phone to the next.
+    fn keep(&self) -> Kept {
+        let (s, view, screen, bar) = (self.scale, self.view(), self.screen_rect(), self.bar_rect().grown(20.0));
+        // Drawn in the same place as in the window, so that it comes out the same to the pixel.
+        let still = |r: Rect, draw: &dyn Fn(&Painter)| {
+            let (w, h) = ((view.w * s).round(), (view.h * s).round());
+            let (x, y) = ((r.x * s).floor().max(0.0), (r.y * s).floor().max(0.0));
+            let (right, bottom) = ((r.right() * s).ceil().min(w), (r.bottom() * s).ceil().min(h));
+            let image = self.kit.offscreen(w as u32, h as u32, s, draw).ok()?;
+            Some((image, rect(x / s, y / s, (right - x) / s, (bottom - y) / s)))
+        };
+        let framed = !self.full && self.config.flag("frame");
+        let shown = self.bar() >= 1.0;
+        let island = shown && framed && self.bar_rect().bottom() <= screen.y;
+        let body = self.body_rect().grown(36.0);
+        let under = framed.then(|| still(if island { body.united(&bar) } else { body }, &|p| {
+            self.paint_body(p);
+            if island {
+                self.paint_bar(p);
+            }
+        })).flatten();
+        Kept {
+            since: Instant::now(),
+            shape: framed.then(|| self.kit.squircle(screen, corner_radius(screen.w, screen.h))),
+            island: island && under.is_some(),
+            over: if shown && !island { still(bar, &|p| self.paint_bar(p)) } else { None },
+            under,
+        }
+    }
+
     /// The graphics card was gone, for example after its driver was updated.
     fn recover(&mut self) {
         let Ok(kit) = Graphics::new().and_then(Kit::new) else { return };
@@ -1021,7 +1095,8 @@ impl App {
         self.show.search = Layer::new();
         self.drop_picture();
         self.shelf = Shelf::default();
-        self.surface = None;
+        (self.surface, self.kept, self.small) = (None, None, None);
+        self.shrinker = Shrinker::default();
         self.kit = kit;
         self.surface = Surface::new(&self.kit, self.main).ok();
         self.lost = self.surface.is_none();
@@ -1070,7 +1145,10 @@ impl App {
         match self.state {
             State::Video => {
                 if let (Some(image), Some(picture)) = (&self.image, &self.picture) {
-                    p.picture(image, picture, r);
+                    match &self.small {
+                        Some((small, _)) => p.ready(small, picture.rotation, r, None),
+                        None => p.picture(image, picture, r),
+                    }
                 }
             }
             State::Waiting => links = screens::draw(p, r, &Screen::Waiting, &look),
@@ -1098,14 +1176,41 @@ impl App {
         if self.full {
             p.block(self.view(), rgb(0));
         } else if self.config.flag("frame") || self.state != State::Video {
-            let radius = corner_radius(screen.w, screen.h);
-            let body = self.body_rect();
-            p.shadow(body, radius + BEZEL, 26.0, 130, 7.0);
-            self.paint_sides(p, body);
-            p.fill(&p.kit.squircle(body, radius + BEZEL), BODY);
-            shape = Some(p.kit.squircle(screen, radius));
+            match self.kept.as_ref().and_then(|kept| kept.under.as_ref()) {
+                Some((image, place)) => p.copy(image, *place, self.scale),
+                None => self.paint_body(p),
+            }
+            shape = self.kept.as_ref().and_then(|kept| kept.shape.clone())
+                .or_else(|| Some(p.kit.squircle(screen, corner_radius(screen.w, screen.h))));
         }
-        p.within(shape.as_ref(), 1.0, || {
+        let show = &self.show;
+        let more = self.old.is_some() || show.search.shown().is_some() || show.pick.shown().is_some()
+            || show.question.shown().is_some() || show.over.shown().is_some() || show.toast.shown().is_some();
+        let alone = self.small.as_ref().zip(self.picture.as_ref()).filter(|_| self.state == State::Video && !more);
+        if let Some(((small, _), picture)) = alone {
+            // Nothing lies over the picture, so it can be cut to its shape at once.
+            self.links.borrow_mut().clear();
+            p.ready(small, picture.rotation, screen, shape.as_ref());
+        } else {
+            self.paint_screen(p, screen, shape.as_ref());
+        }
+        let bar = self.bar();
+        if bar > 0.01 {
+            if bar < 1.0 {
+                p.within(None, bar, || p.at(0.0, (1.0 - bar) * if self.full { -12.0 } else { 8.0 }, (1.0, 1.0), || self.paint_bar(p)));
+            } else {
+                match &self.kept {
+                    Some(Kept { over: Some((image, place)), .. }) => p.copy(image, *place, self.scale),
+                    Some(Kept { island: true, .. }) => {}
+                    _ => self.paint_bar(p),
+                }
+            }
+        }
+    }
+
+    /// The picture and everything that lies over it.
+    fn paint_screen(&self, p: &Painter, screen: Rect, shape: Option<&ID2D1Geometry>) {
+        p.within(shape, 1.0, || {
             let share = self.morph_share();
             match &self.old {
                 Some(old) if share < 1.0 => {
@@ -1151,14 +1256,15 @@ impl App {
                 });
             }
         });
-        let bar = self.bar();
-        if bar > 0.01 {
-            if bar < 1.0 {
-                p.within(None, bar, || p.at(0.0, (1.0 - bar) * if self.full { -12.0 } else { 8.0 }, (1.0, 1.0), || self.paint_bar(p)));
-            } else {
-                self.paint_bar(p);
-            }
-        }
+    }
+
+
+    fn paint_body(&self, p: &Painter) {
+        let (screen, body) = (self.screen_rect(), self.body_rect());
+        let radius = corner_radius(screen.w, screen.h) + BEZEL;
+        p.shadow(body, radius, 26.0, 130, 7.0);
+        self.paint_sides(p, body);
+        p.fill(&p.kit.squircle(body, radius), BODY);
     }
 
     fn toast_rect(&self, kit: &Kit, text: &str) -> Rect {
@@ -1280,7 +1386,7 @@ impl App {
     }
 
     fn drop_picture(&mut self) {
-        (self.picture, self.image) = (None, None);
+        (self.picture, self.image, self.small) = (None, None, None);
         self.dirty = true;
     }
 
@@ -1712,6 +1818,7 @@ impl App {
     }
 
     fn show(&mut self, new: Picture) {
+        self.dirty |= self.busy || self.input.rotation != new.rotation;
         self.busy = false;
         self.input.rotation = new.rotation;
         let first = self.state != State::Video;
@@ -1729,7 +1836,8 @@ impl App {
         self.source = new.size;
         self.image = self.kit.source(&new);
         self.picture = Some(new);
-        self.dirty = true;
+        self.small = None;
+        self.fresh = true;
     }
 
     fn on_event(&mut self, event: Event) {

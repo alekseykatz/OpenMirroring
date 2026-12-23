@@ -684,6 +684,45 @@ impl<'a> Painter<'a> {
         if k == 1.0 { draw() } else { self.at(x * (1.0 - k), y * (1.0 - k), (k, k), draw) }
     }
 
+    /// A picture that has its size already, turned upright and cut to the shape.
+    pub fn ready(&self, image: &ID2D1Bitmap1, rotation: i32, r: Rect, shape: Option<&ID2D1Geometry>) {
+        let (w, h) = if rotation % 180 == 0 { (r.w, r.h) } else { (r.h, r.w) };
+        let (cx, cy) = r.centre();
+        // Exact quarters, so that every pixel stays one.
+        let (sin, cos) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][(rotation.rem_euclid(360) / 90) as usize];
+        let turn = Matrix3x2 { M11: cos, M12: sin, M21: -sin, M22: cos, M31: 0.0, M32: 0.0 };
+        let place = Matrix3x2::translation(-w / 2.0, -h / 2.0) * turn * Matrix3x2::translation(cx, cy);
+        unsafe {
+            if let Some(shape) = shape {
+                let D2D_SIZE_U { width, height } = image.GetPixelSize();
+                let place = Matrix3x2::scale(w / width as f32, h / height as f32) * place;
+                let about = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                };
+                let look = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: place };
+                if let Ok(brush) = self.dc.CreateBitmapBrush(image, Some(&about), Some(&look)) {
+                    self.dc.FillGeometry(shape, &brush, None);
+                }
+                return;
+            }
+            let mut before = Matrix3x2::identity();
+            self.dc.GetTransform(&mut before);
+            self.dc.SetTransform(&(place * before));
+            let to = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
+            self.dc.DrawBitmap(image, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+            self.dc.SetTransform(&before);
+        }
+    }
+
+    /// Puts a part of the window back, which was drawn before in the same place, pixel by pixel.
+    pub fn copy(&self, window: &ID2D1Bitmap1, r: Rect, scale: f32) {
+        let from = D2D_RECT_F { left: r.x * scale, top: r.y * scale, right: r.right() * scale, bottom: r.bottom() * scale };
+        unsafe {
+            self.dc.DrawBitmap(window, Some(&r.d2d()), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&from), None);
+        }
+    }
+
     /// Draws the closure moved and scaled.
     pub fn at(&self, x: f32, y: f32, scale: (f32, f32), draw: impl FnOnce()) {
         unsafe {
