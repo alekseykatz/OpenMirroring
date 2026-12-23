@@ -2066,10 +2066,10 @@ impl App {
         }
     }
 
-    fn check_layout(&mut self, now: bool) {
+    fn check_layout(&mut self) {
         if self.session.as_ref().is_some_and(Session::live) {
             let language = unsafe { GetKeyboardLayout(0) }.0 as usize as u16;
-            self.input.language(language, true, now);
+            self.input.language(language);
         }
     }
 
@@ -2403,7 +2403,7 @@ impl App {
         }
         let mut modifiers = 0;
         if held.ctrl {
-            modifiers |= if usage == shortcuts::SPACE { input::CTRL } else { input::CMD };
+            modifiers |= input::CMD;
         }
         if held.alt {
             modifiers |= input::ALT;
@@ -2412,11 +2412,11 @@ impl App {
             modifiers |= input::SHIFT;
         }
         if down {
-            if modifiers == input::CTRL && usage == shortcuts::SPACE {
-                self.check_layout(true);
+            // The phone would change its language, which comes from Windows.
+            if held.ctrl && usage == shortcuts::SPACE {
                 return true;
             }
-            self.check_layout(false);
+            self.check_layout();
         }
         self.input.key(usage, down, modifiers);
         true
@@ -2428,7 +2428,7 @@ impl App {
         let Some(name) = shortcuts::action(&self.config, &keys) else { return false };
         let (controls, session) = (self.controls(), self.session.is_some());
         let act = match name {
-            "copy" | "paste" | "push" | "layout" | "dim" | "switcher" | "control" | "notices" | "back" | "keyboard"
+            "copy" | "paste" | "push" | "dim" | "switcher" | "control" | "notices" | "back" | "keyboard"
             | "words" | "turn" if !controls => return false,
             "record" if !controls && self.recording.is_none() => return false,
             "home" if keys == "Esc" && !controls => return false,
@@ -2439,7 +2439,6 @@ impl App {
             "zoom-out" => Act::ZoomOut,
             "zoom" => Act::ZoomUsual,
             _ if repeat => return true,
-            "layout" => Act::Layout,
             "shot" => Act::Shot,
             "record" => Act::Record,
             "words" => Act::Words,
@@ -2534,7 +2533,6 @@ impl App {
             Act::ResetPair => self.reset_pair(),
             Act::Press(button) => self.send(Command::Button(button, Way::Click)),
             Act::Dim => self.job(self.undim().unwrap_or(Job::Dim)),
-            Act::Layout => self.check_layout(true),
             Act::Switcher => self.input.switcher(),
             Act::ControlCentre => self.input.pull_down(true),
             Act::Notices => self.input.pull_down(false),
@@ -2905,7 +2903,7 @@ impl App {
             self.dirty = true;
         }
         if self.active && self.controls() && self.search.is_none() {
-            self.check_layout(false);
+            self.check_layout();
         }
         if self.toast.as_ref().is_some_and(|t| now >= t.until) {
             self.toast = None;

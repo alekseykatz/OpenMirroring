@@ -112,7 +112,6 @@ The app does not work on iOS 26 and earlier: an iPhone can stream its screen thi
 | Copy text from the screen | <kbd>Alt</kbd> + <kbd>C</kbd> | `words` |
 | Screenshot to clipboard | <kbd>Ctrl</kbd> + <kbd>P</kbd> | `shot` |
 | Start or stop recording | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> | `record` |
-| Switch the iPhone's input language | <kbd>F3</kbd> | `layout` |
 | On-screen keyboard | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd> | `keyboard` |
 | Turn the picture | <kbd>Alt</kbd> + <kbd>H</kbd> | `turn` |
 | Full screen | <kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd> | `full` |
@@ -132,7 +131,7 @@ You can replace any of them. Close the app, open `%LOCALAPPDATA%\OpenMirroring\v
 | No picture | Unlock the iPhone. During a call, while the camera is open or sound is being recorded, iOS does not share the screen; the picture comes back by itself |
 | The iPhone does not connect | Check that both devices are on the same network and Developer Mode is on |
 | Pairing does not work | Choose “Reset pairing…” in the menu, delete the old entry in Paired Computers and pair again |
-| It types in the wrong language | Press <kbd>F3</kbd> |
+| It types in the wrong language | The iPhone takes the language from Windows. Add that language on the iPhone as well |
 | No text recognition | Add the language you need in the Windows language settings |
 
 ## Data and privacy

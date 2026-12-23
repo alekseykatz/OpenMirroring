@@ -9,6 +9,7 @@ pub mod grab;
 pub mod hid;
 pub mod http;
 pub mod image;
+pub mod language;
 pub mod offer;
 pub mod pair;
 pub mod phone;

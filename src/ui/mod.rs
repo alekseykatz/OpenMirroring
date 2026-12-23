@@ -42,7 +42,6 @@ pub enum Act {
     Press(Button),
     /// Turns the screen of the phone itself down or up again.
     Dim,
-    Layout,
     /// The open apps.
     Switcher,
     ControlCentre,

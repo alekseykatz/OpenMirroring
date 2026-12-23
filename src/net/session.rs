@@ -15,7 +15,7 @@ use super::clipboard::{Clip, Clipboard};
 use super::hid::{Command, Flags, Queued, Worker};
 use super::stream::{Feed, Media, News};
 use super::tools::{Job, Outcome, Tools, keep_awake, light_up};
-use super::{Fail, Res, front, image, pair, phone, within};
+use super::{Fail, Res, front, image, language, pair, phone, within};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -96,7 +96,8 @@ impl Session {
             ask_queue: Some(ask_queue),
         };
         let thread = std::thread::Builder::new().name("iphone".into()).stack_size(8 << 20).spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build();
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(3)
+                .thread_stack_size(8 << 20).enable_all().build();
             match runtime {
                 Ok(runtime) => {
                     runtime.block_on(work.run(outputs));
@@ -230,7 +231,8 @@ impl Work {
                 let (stop, halt) = watch::channel(false);
                 let commands = self.command_queue.take().expect("a session runs once");
                 let jobs = self.job_queue.take().expect("a session runs once");
-                let worker = Worker::new(phone.clone(), clipboard.clone(), self.events.clone(), self.flags.clone());
+                let (tell, heard) = watch::channel(language::Heard::default());
+                let worker = Worker::new(phone.clone(), clipboard.clone(), self.events.clone(), self.flags.clone(), heard);
                 let helpers = [
                     tokio::spawn(worker.run(gate(commands, halt.clone(), 256))),
                     tokio::spawn(Tools::new(phone.clone())
@@ -241,6 +243,7 @@ impl Work {
                 tasks.push(tokio::spawn(keep_awake(phone.clone())));
                 tasks.push(tokio::spawn(sync_clipboard(clipboard, self.events.clone())));
                 tasks.push(tokio::spawn(front::follow(phone.clone(), self.events.clone())));
+                tasks.push(tokio::spawn(language::follow(phone.clone(), tell)));
                 tokio::select! {
                     _ = stopped.wait_for(|stop| *stop) => {}
                     _ = ended.wait_for(|end| *end) => {}

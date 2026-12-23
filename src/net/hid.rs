@@ -9,10 +9,12 @@ use idevice::core_device::{
     TOUCHSCREEN_STATE_RELEASE, TouchscreenContact, UniversalHidServiceClient,
 };
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::clipboard::{Clip, Clipboard};
 use super::grab::{self, Copied};
+use super::language::{self, Heard};
 use super::phone::{Phone, Wire};
 use super::session::{Event, Events};
 use super::{Fail, Res, within};
@@ -59,8 +61,8 @@ pub enum Command {
     /// All keys that are held now.
     Keys(Vec<u16>),
     Button(Button, Press),
-    /// The next keyboard language on the phone.
-    Layout,
+    /// What is typed from now on is meant for this language of Windows.
+    Speak(u16),
     Paste(Clip),
     /// Puts something on the phone's clipboard; true when that happens by itself.
     Put(Clip, bool),
@@ -103,6 +105,15 @@ pub struct Worker {
     universal: Option<UniversalHidServiceClient<Wire>>,
     buttons: Option<IndigoHidClient<Wire>>,
     keyboard: Option<MainKeyboardService>,
+    heard: watch::Receiver<Heard>,
+    /// How often the phone had told a language when its keyboard was connected. That keyboard has a language of its
+    /// own, so what was told before does not count.
+    since: u32,
+    /// The language the phone shall write in, empty when it does not matter.
+    want: String,
+    /// The phone does not have that language or no field is open. The number is the same as in `since`: when the phone
+    /// has told something new, it is worth another try.
+    stuck: Option<u32>,
     /// Where the finger is on the screen.
     contact: Option<(u16, u16)>,
     /// The same for two fingers.
@@ -112,15 +123,23 @@ pub struct Worker {
     pressed: Vec<(Button, Instant)>,
 }
 
+/// Whether these keys write something: a letter, a digit or a sign, or Shift, which goes ahead of them.
+fn writes(keys: &[u16]) -> bool {
+    !keys.iter().any(|k| matches!(k, 0xE0 | 0xE2..=0xE4 | 0xE6 | 0xE7))
+        && keys.iter().any(|k| matches!(k, 0x04..=0x27 | 0x2C..=0x38 | 0x64 | 0xE1 | 0xE5))
+}
+
 fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
 
 impl Worker {
-    pub fn new(phone: Phone, clipboard: Arc<Clipboard>, events: Events, flags: Arc<Flags>) -> Self {
+    pub fn new(phone: Phone, clipboard: Arc<Clipboard>, events: Events, flags: Arc<Flags>, heard: watch::Receiver<Heard>)
+        -> Self {
         let long_ago = Instant::now() - Duration::from_secs(1);
         Worker {
-            phone, clipboard, events, flags, universal: None, buttons: None, keyboard: None, contact: None,
+            phone, clipboard, events, flags, heard, universal: None, buttons: None, keyboard: None, contact: None,
+            since: 0, want: String::new(), stuck: None,
             fingers: None, began: long_ago, ended: long_ago, pressed: Vec::new(),
         }
     }
@@ -215,14 +234,24 @@ impl Worker {
         match command {
             Command::Touch { down, x, y } => self.touch(down, x, y).await,
             Command::Pinch { down, fingers } => self.pinch(down, fingers).await,
-            Command::Keys(keys) => self.keys(&keys).await,
+            Command::Keys(keys) => {
+                if writes(&keys) {
+                    Box::pin(self.speak(3)).await?;
+                }
+                self.keys(&keys).await
+            }
             Command::Button(button, press) => self.button(button, press).await,
-            Command::Layout => {
-                let done = self.report(&[(&[CTRL], 25), (&[CTRL, SPACE], 65), (&[CTRL], 25)]).await;
-                self.keys(&[]).await?;
-                // iOS needs a moment before the next letters come in the new language.
-                sleep(millis(220)).await;
-                done
+            Command::Speak(language) => {
+                let first = self.want.is_empty();
+                (self.want, self.stuck) = (language::code(language), None);
+                if self.heard.borrow().open {
+                    // Before the first letter there is no hurry, and iOS would hide its own keyboard.
+                    if self.keyboard.is_some() { Box::pin(self.speak(2)).await } else { Ok(()) }
+                } else if first {
+                    Ok(())
+                } else {
+                    self.step(1).await.map(|_| ())
+                }
             }
             Command::Take => {
                 match self.clipboard.read().await? {
@@ -346,6 +375,71 @@ impl Worker {
         }
     }
 
+    /// The language the phone writes in now, None when it has not told it.
+    fn spoken(&self) -> Option<String> {
+        let heard = self.heard.borrow();
+        (heard.count != self.since).then(|| heard.language.clone())
+    }
+
+    /// Goes to the next language of the phone and returns it, when the phone tells it. iOS jumps between the last two;
+    /// pressing Space more often while Ctrl is held leads to the others.
+    async fn step(&mut self, times: usize) -> Res<Option<String>> {
+        if self.keyboard.is_none() {
+            self.keys(&[]).await?;
+        }
+        let before = self.heard.borrow_and_update().count;
+        let mut presses: Vec<(&[u16], u64)> = vec![(&[CTRL], 25)];
+        for _ in 0..times {
+            presses.extend([(&[CTRL, SPACE][..], 65), (&[CTRL][..], if times > 1 { 90 } else { 25 })]);
+        }
+        let done = self.report(&presses).await;
+        self.keys(&[]).await?;
+        done?;
+        if !self.heard.borrow().open {
+            // iOS needs a moment before the next letters come in the new language.
+            sleep(millis(220)).await;
+            return Ok(None);
+        }
+        let told = self.heard.wait_for(|heard| heard.count != before);
+        let told = tokio::time::timeout(millis(280), told).await.is_ok_and(|heard| heard.is_ok());
+        if told {
+            sleep(millis(100)).await;
+        }
+        Ok(if told { self.spoken() } else { None })
+    }
+
+    /// Brings the phone to the language of Windows, when it has that one. After so many tries without an answer there
+    /// is no field to write in.
+    async fn speak(&mut self, tries: usize) -> Res<()> {
+        let count = self.heard.borrow().count;
+        if self.want.is_empty() || !self.heard.borrow().open || self.stuck == Some(count) {
+            return Ok(());
+        }
+        if self.keyboard.is_none() {
+            self.keys(&[]).await?;
+        }
+        if self.spoken().as_ref() == Some(&self.want) {
+            return Ok(());
+        }
+        let (mut way, mut silent) = (String::new(), 0);
+        for times in [1, 1, 2, 2, 1] {
+            let now = self.step(times).await?;
+            way += &format!(" {}", now.as_deref().unwrap_or("-"));
+            if now.as_ref() == Some(&self.want) {
+                crate::log!("language", "{}:{way}", self.want);
+                return Ok(());
+            }
+            silent = if now.is_none() { silent + 1 } else { 0 };
+            if silent == tries {
+                break;
+            }
+        }
+        crate::log!("language", "{}:{way}, given up", self.want);
+        // The first letter is worth another try.
+        self.stuck = (tries > 2).then(|| self.heard.borrow().count);
+        Ok(())
+    }
+
     /// Waits for what the app copies and fetches it. From here on the phone can be used, however long it takes.
     fn collect(&self, before: Option<i64>, mut copied: Option<Copied>, opened: bool, folder: PathBuf) {
         let clipboard = self.clipboard.clone();
@@ -458,6 +552,7 @@ impl Worker {
         let wrong = |e| Fail::Link(-989, format!("{e:?}"));
         if self.keyboard.is_none() {
             // Only now: with a keyboard connected iOS does not show its own on the screen.
+            self.since = self.heard.borrow().count;
             self.keyboard = Some(client.create_main_keyboard().await.map_err(wrong)?);
             sleep(millis(300)).await;
         }

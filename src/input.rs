@@ -306,17 +306,14 @@ impl Input {
         }
     }
 
-    /// The phone does not tell the language of its keyboard, so follow the changes in Windows. Variants of one
-    /// language count as the same.
-    pub fn language(&mut self, language: u16, follow: bool, now: bool) {
-        let before = self.language;
-        if language != 0 {
-            self.language = Some(language & 0x3FF);
-        }
-        if now || follow && before.is_some() && before != self.language {
+    /// The phone shall write in the language of Windows. Variants of one language count as the same.
+    pub fn language(&mut self, language: u16) {
+        let new = (language != 0).then_some(language & 0x3FF);
+        if new.is_some() && new != self.language {
+            self.language = new;
             self.held.clear();
             self.modifiers = 0;
-            self.out.push((Command::Layout, Duration::ZERO));
+            self.out.push((Command::Speak(language), Duration::ZERO));
         }
     }
 
