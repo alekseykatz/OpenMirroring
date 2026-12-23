@@ -16,7 +16,7 @@
   <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest"><img src="https://img.shields.io/badge/version-1.1-0A7AFF" alt="Version 1.1"></a>
   <img src="https://img.shields.io/badge/Windows-x64-0078D4" alt="Windows x64">
   <img src="https://img.shields.io/badge/iOS-27%2B-5E5CE6" alt="iOS 27 or later">
-  <img src="https://img.shields.io/badge/Rust-2024-B7410E" alt="Written in Rust">
+  <img src="https://img.shields.io/badge/Rust-v1.100.1-B7410E" alt="Written in Rust">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-3DA639" alt="GPL-3.0 license"></a>
 </p>
 
