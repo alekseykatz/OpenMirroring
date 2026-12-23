@@ -73,7 +73,7 @@ the full list by version is in [releases](../../releases).
 | computer | windows 10 / 11 | mac with macos 15+ | windows 10 / 11 |
 | see the iphone screen and control it | ✓ | ✓ | – |
 | use the iphone in your hand at the same time | ✓ | – | ✓ |
-| iphone notifications on the computer | – | ✓ | ✓ |
+| iphone notifications on the computer | you see them on the screen | ✓ | ✓ |
 | calls on the computer | – | in other mac apps | ✓ |
 | works in the eu | ✓ | – | ✓ |
 | needed on the iphone | ios 27+, developer mode, pairing once | ios 18+, the same apple account, bluetooth, locked and nearby | ios 16+, bluetooth |
