@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h1 align="center">openmirroring</h1>
+<h1 align="center">OpenMirroring</h1>
 
 <p align="center">
   управление твоим айфоном на windows. open source аналог iphone mirroring от apple, без airplay

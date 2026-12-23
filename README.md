@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h1 align="center">openmirroring</h1>
+<h1 align="center">OpenMirroring</h1>
 
 <p align="center">
   control your iphone from windows. an open source alternative to apple's iphone mirroring, no airplay
