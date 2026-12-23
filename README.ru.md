@@ -1,8 +1,6 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/icon-white.png">
-    <img src="docs/icon.png" width="128" height="128" alt="openmirroring">
-  </picture>
+  <img src="docs/icon.png#gh-light-mode-only" width="128" height="128" alt="openmirroring">
+  <img src="docs/icon-white.png#gh-dark-mode-only" width="128" height="128" alt="openmirroring">
 </p>
 
 <h1 align="center">OpenMirroring</h1>
@@ -29,7 +27,7 @@
 
 ---
 
-![начальный экран и создание пары в тёмной и светлой теме](docs/screenshot.ru.png)
+![подключи, создай пару, пользуйся](docs/screenshot.ru.png)
 
 ## что внутри
 

@@ -1,8 +1,6 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/icon-white.png">
-    <img src="docs/icon.png" width="128" height="128" alt="openmirroring">
-  </picture>
+  <img src="docs/icon.png#gh-light-mode-only" width="128" height="128" alt="openmirroring">
+  <img src="docs/icon-white.png#gh-dark-mode-only" width="128" height="128" alt="openmirroring">
 </p>
 
 <h1 align="center">OpenMirroring</h1>
@@ -29,7 +27,7 @@
 
 ---
 
-![start screen and pairing in the dark and the light theme](docs/screenshot.png)
+![connect, pair once, use it](docs/screenshot.png)
 
 ## features
 
