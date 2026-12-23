@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest"><img src="https://img.shields.io/badge/version-1.0-0A7AFF" alt="Версия 1.0"></a>
+  <a href="https://github.com/alekseykatz/OpenMirroring/releases/latest"><img src="https://img.shields.io/badge/version-1.1-0A7AFF" alt="Версия 1.1"></a>
   <img src="https://img.shields.io/badge/Windows-x64-0078D4" alt="Windows x64">
   <img src="https://img.shields.io/badge/iOS-27%2B-5E5CE6" alt="iOS 27 или новее">
   <img src="https://img.shields.io/badge/Rust-2024-B7410E" alt="Написано на Rust">
@@ -36,7 +36,7 @@ OpenMirroring показывает экран iPhone в окне Windows и по
 
 | Версия | Файл | Размер | Изменения |
 |---|:---:|:---:|:---:|
-| **1.0** | **[Скачать EXE](https://github.com/alekseykatz/OpenMirroring/releases/latest/download/OpenMirroring.exe)** | 15 МБ | [Описание](https://github.com/alekseykatz/OpenMirroring/releases/latest) |
+| **1.1** | **[Скачать EXE](https://github.com/alekseykatz/OpenMirroring/releases/latest/download/OpenMirroring.exe)** | 15 МБ | [Описание](https://github.com/alekseykatz/OpenMirroring/releases/latest) |
 
 - **Установка не нужна.** Просто запустите файл.
 - **Удаление.** Удалите exe и папку `%LOCALAPPDATA%\OpenMirroring`.
