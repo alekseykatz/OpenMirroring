@@ -1,0 +1,3155 @@
+//! The window shaped like the phone, and everything the user does with it.
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1ImageSource};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITORINFO, MonitorFromPoint, RGN_OR, SetWindowRgn, ValidateRect,
+};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardSequenceNumber};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, ReleaseCapture, SetCapture, ToUnicodeEx,
+};
+use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{GUID, PCWSTR, Result, w};
+
+use super::Act;
+use super::art::{self, ALARM, BAR, BLUE, BODY, Caption, Icon};
+use super::drag::{self, Ghost};
+use super::menu::{Item, Menu, Tip};
+use super::motion::{self, Entry, Heat, Layer, soft};
+use super::paint::{Align, Colour, Kit, Painter, Rect, rect, rgb};
+use super::reader;
+use super::receive::{self, Drag};
+use super::screens::{self, Links, Look, Screen};
+use super::search::{Search, Shelf};
+use super::surface::{self, Surface};
+use super::tile;
+use crate::board::{self, Pixels};
+use crate::config::Config;
+use crate::input::{self, Input};
+use crate::lang::{self, tr};
+use crate::media::audio::Sound;
+use crate::media::graphics::Graphics;
+use crate::media::record::{Recorder, Told};
+use crate::media::video::{Picture, Player};
+use crate::net::apps::Ask;
+use crate::net::clipboard::Clip;
+use crate::net::front;
+use crate::net::grab;
+use crate::net::hid::{Button, Command, Press as Way};
+use crate::net::pair::{self, Stage};
+use crate::net::session::{Event, NO_PAIR, Outputs, Session};
+use crate::net::tools::{Job, Outcome};
+use crate::shortcuts::{self, Held};
+
+pub const CLASS: PCWSTR = w!("OpenMirroringWindow");
+pub const TITLE: PCWSTR = w!("OpenMirroring");
+
+/// The black border around the picture.
+const BEZEL: f32 = 7.0;
+/// Transparent room for the island and the shadow.
+const PAD: f32 = BAR + 22.0;
+/// The smallest long side of the picture.
+const MIN_LONG: f32 = 420.0;
+/// The shape of the phone until a real picture arrives.
+const PORTRAIT: (u32, u32) = (1206, 2622);
+/// The buttons on the island are small, so that the name of the phone has room.
+const TOOL_W: f32 = 24.0;
+const CAPTION_W: f32 = 27.0;
+const MORPH: f32 = 0.42;
+const FADE: f32 = 0.22;
+/// How long the background of the first screen grows.
+const GROW: f32 = 0.7;
+/// The keys on the sides: where they begin and how long they are, as shares of the height.
+const SIDES: [(Button, f32, f32); 4] = [(Button::Mute, 0.155, 0.04), (Button::VolumeUp, 0.23, 0.075),
+                                        (Button::VolumeDown, 0.325, 0.075), (Button::Lock, 0.26, 0.12)];
+
+const NEWS: u32 = WM_APP + 1;
+const TICK: usize = 1;
+const SPIN: usize = 2;
+
+const NO_FRAMES: &str = "Нет кадров HEVC. Проверьте, что iPhone разблокирован.";
+const LOSE_RECORD: &str = "Идёт запись";
+const ASK_FIELD: &str = "Нажмите на поле, куда вставить файл";
+/// What goes to the phone by itself at most.
+const MOST_IMAGE: usize = 25 << 20;
+const MOST_TEXT: usize = 4 << 20;
+/// How long a lost connection is tried again, in seconds.
+const PATIENCE: u64 = 30 * 60;
+/// Less than this share of the screen changes all the time.
+const CHANGED: f32 = 0.035;
+
+/// What other threads tell the window. The number says which session or pairing it is about.
+enum News {
+    Picture(u32),
+    Session(u32, Event),
+    Pair(u32, Stage),
+    Shot(Option<board::Image>),
+    Copied(u32, Option<board::Image>),
+    /// What is on the clipboard of Windows, by its number there. None when it is not for the phone.
+    Board(u32, u32, Option<Clip>),
+    Record(u32, Told),
+    /// Where the menu of the app has its "Copy".
+    Entry(u32, Option<(f64, f64)>),
+    /// The words on the screen, or what to say instead.
+    Words(u32, std::result::Result<String, &'static str>),
+    Drag(Drag),
+}
+
+#[derive(Clone)]
+struct Post {
+    window: isize,
+    queue: Sender<News>,
+}
+
+impl Post {
+    fn send(&self, news: News) {
+        if self.queue.send(news).is_ok() {
+            let _ = unsafe { PostMessageW(Some(HWND(self.window as *mut _)), NEWS, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum State {
+    Waiting,
+    Connecting,
+    Pairing,
+    Video,
+    Locked,
+    Failed,
+}
+
+/// The shape of the mouse cursor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    Arrow,
+    Hand,
+    Edge((i32, i32)),
+    Cross,
+    Hidden,
+}
+
+/// What was on the screen before, for the soft change.
+enum Old {
+    Picture(ID2D1ImageSource, Picture),
+    Still(ID2D1Bitmap1),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Press {
+    None,
+    Act(Act),
+    Side(Button),
+    Touch,
+    /// Something is being pulled out of the phone.
+    Grab,
+    /// Words are being chosen.
+    Pick,
+    Drag { from: (i32, i32), was: (f32, f32), moving: bool },
+    /// The opposite side stays at the anchor. Places in points of the whole screen.
+    Resize { edge: (i32, i32), anchor: (f32, f32), offset: (f32, f32), size: (f32, f32) },
+}
+
+/// The connection broke off, and the program tries to get it back.
+struct Retry {
+    since: Instant,
+    /// The next attempt; None while one is running.
+    at: Option<Instant>,
+}
+
+/// Files are on the clipboard of the phone and have to get into the app on its screen.
+struct Paste {
+    step: Step,
+    /// When to go on.
+    at: Instant,
+    /// How often Cmd+V was tried.
+    tries: u32,
+    /// The screen before Cmd+V.
+    before: Option<Pixels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    /// A field may have the cursor now.
+    Ready,
+    /// Cmd+V was sent.
+    Sent,
+    /// The user shall tap the field.
+    Asked,
+}
+
+/// A file is held on the phone until its menu opens; "Copy" is there.
+struct Hold {
+    place: (f64, f64),
+    /// When to look for the menu; None while the words are being read.
+    look: Option<Instant>,
+    tries: u32,
+}
+
+/// Words are to be copied from the screen: the two corners that the mouse has given, in shares of the screen.
+#[derive(Default, Clone)]
+struct Pick {
+    from: Option<(f32, f32)>,
+    to: (f32, f32),
+}
+
+impl Pick {
+    fn area(&self) -> Option<Rect> {
+        let (a, b) = (self.from?, self.to);
+        Some(rect(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs()))
+    }
+}
+
+struct Pairing {
+    stage: Stage,
+    since: Instant,
+    /// Dropped to stop it.
+    _halt: tokio::sync::oneshot::Sender<()>,
+}
+
+#[derive(Clone)]
+struct Question {
+    title: &'static str,
+    text: &'static str,
+    yes: &'static str,
+    then: Act,
+}
+
+#[derive(Clone)]
+struct Toast {
+    text: String,
+    act: Option<Act>,
+    until: Instant,
+}
+
+/// Everything that moves by itself. It follows what the program does and never decides anything.
+struct Show {
+    /// Since when the screen and its background are there.
+    entered: Instant,
+    ground: Instant,
+    search: Layer<Search>,
+    question: Layer<Question>,
+    toast: Layer<Toast>,
+    pick: Layer<Pick>,
+    over: Layer<()>,
+    buttons: Heat<Act>,
+    sides: Heat<Button>,
+    /// Menus that are still going away.
+    menus: Vec<(Menu, Instant)>,
+}
+
+/// Where the mouse was let go before the files were here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Released {
+    Desktop,
+    Elsewhere,
+    /// Back over the window: the user has changed their mind.
+    Here,
+}
+
+enum Kind {
+    Caption(Caption),
+    Tool(Icon),
+    /// Ends the recording.
+    Stop,
+    Pause,
+}
+
+pub struct App {
+    main: HWND,
+    kit: Kit,
+    /// Only away while the window is being drawn.
+    surface: Option<Surface>,
+    lost: bool,
+    post: Post,
+    news: Receiver<News>,
+    config: Config,
+
+    state: State,
+    number: u32,
+    session: Option<Session>,
+    ending: Vec<Session>,
+    start_next: bool,
+    player: Option<Player>,
+    sound: Option<Arc<Sound>>,
+    phone_name: String,
+    failure: &'static str,
+    busy: bool,
+    connecting_since: Instant,
+    pairing: Option<Pairing>,
+    pair_number: u32,
+    paired_at: Option<Instant>,
+
+    picture: Option<Picture>,
+    image: Option<ID2D1ImageSource>,
+    source: (u32, u32),
+    back: Option<ID2D1Bitmap1>,
+    old: Option<Old>,
+    links: RefCell<Links>,
+
+    input: Input,
+    turn: i32,
+    swipe_until: Instant,
+    /// The state of the Windows clipboard that was dealt with last, and whether the phone has the same.
+    shared: u32,
+    synced: bool,
+    /// When to look at the clipboard of Windows.
+    board_at: Option<Instant>,
+    recording: Option<Instant>,
+    /// Since when the recording has a pause.
+    paused: Option<Instant>,
+    saving: bool,
+    /// Without it the phone itself records.
+    recorder: Option<Recorder>,
+    record_number: u32,
+    /// Films that are being completed.
+    finishing: Vec<std::thread::JoinHandle<()>>,
+    retry: Option<Retry>,
+    live_at: Instant,
+    /// The app on the screen of the phone, when it tells.
+    front: String,
+    paste: Option<Paste>,
+    /// Where the files were dropped, in shares of the screen.
+    dropped: Option<(f64, f64)>,
+    hold: Option<Hold>,
+    pick: Option<Pick>,
+    clock: Option<String>,
+
+    /// Pixels per point.
+    scale: f32,
+    /// The middle of the phone, in pixels of the screen.
+    centre: (f32, f32),
+    monitor: RECT,
+    area: RECT,
+    window: RECT,
+    long: f32,
+    from: (f32, f32),
+    to: (f32, f32),
+    morph: Option<Instant>,
+    full: bool,
+    region: Vec<RECT>,
+
+    bar_from: f32,
+    bar_goal: f32,
+    bar_since: Instant,
+    bar_until: Instant,
+    hover: Option<Act>,
+    /// The button on the screen itself under the mouse.
+    link_hover: Option<Act>,
+    show: Show,
+    side_hover: Option<Button>,
+    side_down: Option<Button>,
+    press: Press,
+    /// Since when a finger is held beside the phone.
+    outside: Option<Instant>,
+    /// When the finger was put down, and the screen before the phone has lifted a photo.
+    touched: Instant,
+    before: Option<Pixels>,
+    ghost: Option<Ghost>,
+    /// Files are on their way; the inner value once the mouse was let go.
+    grab: Option<Option<Released>>,
+    /// Files to be dragged out as soon as nothing else is being done.
+    carry: Option<Vec<PathBuf>>,
+    /// Files are held over the window.
+    over: bool,
+    /// Files are on their way to the phone.
+    giving: bool,
+    shape: Shape,
+    cursor: ((i32, i32), Instant),
+    toast: Option<Toast>,
+    question: Option<Question>,
+    confirmed: Option<Act>,
+    drop_record: bool,
+    born: Instant,
+    active: bool,
+    dirty: bool,
+
+    menu: Option<Menu>,
+    menu_pressed: bool,
+    tip: Option<(Tip, String)>,
+    tip_shown_at: Option<(i32, i32)>,
+    search: Option<Search>,
+    shelf: Shelf,
+    pub quit: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Messages that came while the program was busy with another one.
+    static LATE: RefCell<Vec<(HWND, u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
+    /// Windows runs the messages itself while files are dragged, so nobody else draws.
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let handled = APP.with(|app| match app.try_borrow_mut() {
+        Ok(mut app) => app.as_mut().and_then(|app| app.message(hwnd, message, w, l)),
+        Err(_) => {
+            if matches!(message, WM_ACTIVATE | WM_CAPTURECHANGED | WM_DPICHANGED) {
+                LATE.with(|late| late.borrow_mut().push((hwnd, message, w, l)));
+            }
+            None
+        }
+    });
+    // Nothing is borrowed any more, so what had to wait can be done now.
+    APP.with(|app| {
+        if let Ok(mut app) = app.try_borrow_mut()
+            && let Some(app) = app.as_mut()
+        {
+            loop {
+                let late = LATE.with(|late| std::mem::take(&mut *late.borrow_mut()));
+                if late.is_empty() {
+                    break;
+                }
+                for (hwnd, message, w, l) in late {
+                    app.message(hwnd, message, w, l);
+                }
+            }
+            if DRAGGING.get() {
+                app.frame();
+            }
+        }
+    });
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, message, w, l) })
+}
+
+/// Screen corner radius for a picture of this size. Phones with a home button have nearly square corners.
+fn corner_radius(w: f32, h: f32) -> f32 {
+    let (short, long) = (w.min(h), w.max(h));
+    short * if short / long < 0.55 { 0.16 } else { 0.025 }
+}
+
+fn monitor_of(point: (f32, f32), nearest: bool) -> Option<(RECT, RECT)> {
+    let flags = if nearest { MONITOR_DEFAULTTONEAREST } else { MONITOR_DEFAULTTONULL };
+    let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let monitor: HMONITOR = MonitorFromPoint(POINT { x: point.0 as i32, y: point.1 as i32 }, flags);
+        (!monitor.is_invalid() && GetMonitorInfoW(monitor, &mut about).as_bool()).then_some((about.rcMonitor, about.rcWork))
+    }
+}
+
+fn middle(r: &RECT) -> (f32, f32) {
+    ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0)
+}
+
+fn key_is_down(key: i32) -> bool {
+    unsafe { GetKeyState(key) < 0 }
+}
+
+fn held() -> Held {
+    Held { ctrl: key_is_down(0x11), alt: key_is_down(0x12), shift: key_is_down(0x10), win: key_is_down(0x5B) || key_is_down(0x5C) }
+}
+
+fn to_front(window: HWND) {
+    let _ = unsafe { SetForegroundWindow(window) };
+}
+
+fn cursor() -> (i32, i32) {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+fn known_folder(id: &GUID) -> PathBuf {
+    let folder = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok().map(|path| {
+        let text = unsafe { path.to_string() }.unwrap_or_default();
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const _)) };
+        PathBuf::from(text)
+    });
+    folder.filter(|p| p.is_absolute()).unwrap_or_else(crate::paths::data_dir)
+}
+
+pub fn records_folder() -> PathBuf {
+    known_folder(&FOLDERID_Pictures).join("OpenMirroring")
+}
+
+/// Where files from the phone wait until they are dropped somewhere.
+fn waiting_folder() -> PathBuf {
+    crate::paths::data_dir().join("drag")
+}
+
+/// Moves files into a folder without replacing anything there. True when all of them have arrived.
+fn put_away(files: &[PathBuf], folder: &Path) -> bool {
+    let _ = std::fs::create_dir_all(folder);
+    let part = |name: Option<&std::ffi::OsStr>| name.unwrap_or_default().to_string_lossy().into_owned();
+    files.iter().all(|file| {
+        let target = grab::free(folder, &part(file.file_stem()), &part(file.extension()));
+        std::fs::rename(file, &target).is_ok()
+            || std::fs::copy(file, &target).is_ok_and(|_| std::fs::remove_file(file).is_ok())
+    })
+}
+
+/// The share of the screen that looks different, without the clock at the top.
+fn differs(a: &Pixels, b: &Pixels) -> f32 {
+    if (a.width, a.height) != (b.width, b.height) {
+        return 1.0;
+    }
+    let (w, h) = (a.width as usize, a.height as usize);
+    let (mut all, mut other) = (0, 0);
+    for y in (h / 14..h).step_by((h / 120).max(1)) {
+        for x in (0..w).step_by((w / 60).max(1)) {
+            let i = (y * w + x) * 4;
+            all += 1;
+            other += (0..3).any(|c| a.data[i + c].abs_diff(b.data[i + c]) > 28) as u32;
+        }
+    }
+    other as f32 / all.max(1) as f32
+}
+
+/// Whether the desktop itself is at this place, not a window.
+fn on_desktop(at: (i32, i32)) -> bool {
+    let mut name = [0u16; 32];
+    let length = unsafe { GetClassNameW(GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT), &mut name) };
+    matches!(String::from_utf16_lossy(&name[..length as usize]).as_str(), "Progman" | "WorkerW")
+}
+
+pub fn register() {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        // The icon is in the resources of the program; without it Windows shows its own.
+        let icon = LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default();
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32, style: CS_DBLCLKS, lpfnWndProc: Some(procedure),
+            hInstance: instance.into(), hIcon: icon, lpszClassName: CLASS, ..Default::default()
+        });
+    }
+}
+
+/// Shows the window and stays here until it is closed.
+pub fn run(config: Config) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Dragging needs more than CoInitialize.
+        let _ = OleInitialize(None);
+    }
+    register();
+    let _ = std::fs::remove_dir_all(waiting_folder());
+    motion::allow(surface::lively());
+    let mut app = App::new(config)?;
+    app.frame();
+    if let Some(surface) = &app.surface {
+        surface.appear(app.middle());
+    }
+    let (main, post) = (app.main, app.post.clone());
+    APP.with(|slot| *slot.borrow_mut() = Some(app));
+    // Not the files that come from this window itself.
+    let may = || !DRAGGING.get() && APP.with(|slot| slot.try_borrow().is_ok_and(|app| app.as_ref().is_some_and(App::controls)));
+    if let Err(error) = receive::listen(main, may, move |drag| post.send(News::Drag(drag))) {
+        log!("drag", "no files from outside: {:08x}", error.code().0);
+    }
+    unsafe {
+        let _ = ShowWindow(main, SW_SHOW);
+        SetTimer(Some(main), TICK, 80, None);
+        SetTimer(Some(main), SPIN, 40, None);
+        // Everything copied in Windows is told from now on.
+        let _ = AddClipboardFormatListener(main);
+    }
+    APP.with(|slot| {
+        if let Some(app) = slot.borrow_mut().as_mut() {
+            app.apply_on_top();
+            app.start();
+        }
+    });
+    let mut message = MSG::default();
+    'all: loop {
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT {
+                break 'all;
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            if APP.with(|slot| slot.borrow().as_ref().is_none_or(|app| app.quit)) {
+                break 'all;
+            }
+        }
+        let carry = APP.with(|slot| slot.borrow_mut().as_mut().and_then(|app| Some((app.main, app.carry.take()?))));
+        if let Some((window, files)) = carry {
+            DRAGGING.set(true);
+            let _ = unsafe { ReleaseCapture() };
+            // Comes back when the mouse is let go. Until then Windows calls the window by itself.
+            let taken = drag::carry(window, &files);
+            DRAGGING.set(false);
+            log!("drag", "{}", taken.map_or_else(|e| format!("failed: {:08x}", e.code().0), |t| format!("taken: {t}")));
+            APP.with(|slot| {
+                if let Some(app) = slot.borrow_mut().as_mut() {
+                    (app.press, app.dirty) = (Press::None, true);
+                }
+            });
+        }
+        let moving = APP.with(|slot| slot.borrow_mut().as_mut().is_some_and(App::frame));
+        if !moving {
+            let _ = unsafe { WaitMessage() };
+        }
+    }
+    receive::stop(main);
+    if let Some(app) = APP.with(|slot| slot.borrow_mut().take()) {
+        app.close();
+    }
+    let _ = std::fs::remove_dir_all(waiting_folder());
+    Ok(())
+}
+
+impl App {
+    fn new(config: Config) -> Result<App> {
+        let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let saved = config.get("centre").as_array().filter(|c| c.len() == 2)
+            .and_then(|c| Some((c[0].as_f64()? as f32, c[1].as_f64()? as f32)))
+            .and_then(|point| monitor_of(point, false).map(|m| (point, m)));
+        let (centre, (monitor, area)) = saved.unwrap_or_else(|| {
+            let found = monitor_of((0.0, 0.0), true).unwrap_or_default();
+            (middle(&found.1), found)
+        });
+        let main = unsafe {
+            CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW, CLASS, TITLE,
+                WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, centre.0 as i32 - 200, centre.1 as i32 - 200, 400, 400, None, None,
+                Some(instance.into()), None)
+        }?;
+        let kit = Kit::new(Graphics::new()?)?;
+        let (sender, news) = channel();
+        let now = Instant::now();
+        let mut app = App {
+            main, surface: None, lost: false, post: Post { window: main.0 as isize, queue: sender }, news,
+            state: State::Waiting, number: 0, session: None, ending: Vec::new(), start_next: false, player: None,
+            sound: None, phone_name: String::new(), failure: "", busy: false, connecting_since: now, pairing: None,
+            pair_number: 0, paired_at: None, picture: None, image: None, source: PORTRAIT, back: None, old: None,
+            links: RefCell::default(), input: Input::default(), turn: 0,
+            swipe_until: now, shared: 0, synced: false, board_at: None, recording: None, paused: None, saving: false, recorder: None,
+            record_number: 0, finishing: Vec::new(), retry: None, live_at: now, front: String::new(), paste: None,
+            dropped: None, hold: None, pick: None, clock: None,
+            scale: surface::scale(main), centre, monitor, area, window: RECT::default(), long: config.number("scale") as f32,
+            from: (1.0, 1.0), to: (1.0, 1.0), morph: None, full: false, region: Vec::new(), bar_from: 1.0, bar_goal: 1.0,
+            bar_since: now, bar_until: now + Duration::from_secs(4), hover: None, link_hover: None, side_hover: None, side_down: None,
+            show: Show {
+                entered: motion::now(), ground: motion::now(), search: Layer::new(), question: Layer::new(), toast: Layer::new(),
+                pick: Layer::new(), over: Layer::new(), buttons: Heat::new(), sides: Heat::new(), menus: Vec::new(),
+            },
+            press: Press::None, outside: None, grab: None, carry: None, over: false, giving: false,
+            touched: Instant::now(), before: None, ghost: None, shape: Shape::Arrow, cursor: (cursor(), now), toast: None, question: None, confirmed: None,
+            drop_record: false, born: now, active: false, dirty: true, menu: None, menu_pressed: false, tip: None,
+            tip_shown_at: None, search: None, shelf: Shelf::default(), quit: false,
+            kit, config,
+        };
+        if app.long < MIN_LONG {
+            app.long = app.usual_long();
+        }
+        app.settle();
+        app.sync();
+        app.surface = Some(Surface::new(&app.kit, main)?);
+        Ok(app)
+    }
+
+    /// Ends everything in order, so that the phone does not stay occupied.
+    fn close(mut self) {
+        if let Some(surface) = self.surface.as_ref().filter(|_| motion::allowed()) {
+            surface.leave(self.middle());
+            std::thread::sleep(Duration::from_secs_f32(surface::LEAVE));
+        }
+        let _ = unsafe { ShowWindow(self.main, SW_HIDE) };
+        self.config.set("centre", vec![self.centre.0.round() as i64, self.centre.1.round() as i64]);
+        self.end_session();
+        self.pairing = None;
+        self.wait_for_the_end(8, 20);
+        self.read_news();
+        let _ = unsafe { DestroyWindow(self.main) };
+    }
+
+    /// Waits for the sessions, and longer for films, so many seconds at most.
+    fn wait_for_the_end(&self, sessions: u64, films: u64) {
+        let start = Instant::now();
+        let busy = || {
+            let passed = start.elapsed().as_secs();
+            passed < sessions && self.ending.iter().any(|s| !s.finished()) || passed < films && self.finishing.iter().any(|t| !t.is_finished())
+        };
+        while busy() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ places
+
+    /// The middle of the window in its own pixels.
+    fn middle(&self) -> (f32, f32) {
+        let w = &self.window;
+        ((w.right - w.left) as f32 / 2.0, (w.bottom - w.top) as f32 / 2.0)
+    }
+
+    fn px(&self, v: f32) -> i32 {
+        (v * self.scale).round() as i32
+    }
+
+    fn area_size(&self) -> (f32, f32) {
+        ((self.area.right - self.area.left) as f32 / self.scale, (self.area.bottom - self.area.top) as f32 / self.scale)
+    }
+
+    fn usual_long(&self) -> f32 {
+        (self.area_size().1 * 0.8).min(860.0)
+    }
+
+    /// The longest side that still fits on the screen in this shape.
+    fn limit(&self, w: f32, h: f32) -> f32 {
+        let (aw, ah) = self.area_size();
+        ((aw - 2.0 * BEZEL - 8.0) / w).min((ah - 2.0 * BEZEL - 8.0) / h) * w.max(h)
+    }
+
+    fn wanted_size(&self) -> (f32, f32) {
+        let (w, h) = if matches!(self.state, State::Video | State::Locked) { self.source } else { PORTRAIT };
+        let (w, h) = (w as f32, h as f32);
+        let k = self.long.min(self.limit(w, h)) / w.max(h);
+        (w * k, h * k)
+    }
+
+    /// The size without any movement.
+    fn settle(&mut self) {
+        self.to = self.wanted_size();
+        self.from = self.to;
+        self.morph = None;
+        self.dirty = true;
+    }
+
+    fn morph_share(&self) -> f32 {
+        self.morph.map_or(1.0, |t| soft(motion::since(t) / MORPH))
+    }
+
+    fn size(&self) -> (f32, f32) {
+        let v = self.morph_share();
+        (self.from.0 + (self.to.0 - self.from.0) * v, self.from.1 + (self.to.1 - self.from.1) * v)
+    }
+
+    fn start_morph(&mut self) {
+        self.from = self.size();
+        self.to = self.wanted_size();
+        self.morph = Some(motion::now());
+        self.dirty = true;
+    }
+
+    fn resizing(&self) -> bool {
+        matches!(self.press, Press::Resize { .. })
+    }
+
+    /// Puts the window where it belongs now.
+    fn sync(&mut self) {
+        let window = if self.full || self.resizing() {
+            // While the size changes the window covers the screen, so nothing flickers.
+            self.monitor
+        } else {
+            let side = self.px((self.long + 2.0 * (BEZEL + PAD)).ceil());
+            let (left, top) = ((self.centre.0 - side as f32 / 2.0).round() as i32, (self.centre.1 - side as f32 / 2.0).round() as i32);
+            RECT { left, top, right: left + side, bottom: top + side }
+        };
+        if window != self.window {
+            self.window = window;
+            surface::place(self.main, window);
+        }
+        self.dirty = true;
+    }
+
+    /// The window has come to another screen, or the screen has changed.
+    fn look_around(&mut self) {
+        self.scale = surface::scale(self.main);
+        if let Some((monitor, area)) = monitor_of(self.centre, true)
+            && (monitor, area) != (self.monitor, self.area)
+        {
+            (self.monitor, self.area) = (monitor, area);
+            self.settle();
+        }
+        self.sync();
+    }
+
+    /// From pixels of the screen to points of the window.
+    fn local(&self, at: (i32, i32)) -> (f32, f32) {
+        ((at.0 - self.window.left) as f32 / self.scale, (at.1 - self.window.top) as f32 / self.scale)
+    }
+
+    fn view(&self) -> Rect {
+        let w = &self.window;
+        rect(0.0, 0.0, (w.right - w.left) as f32 / self.scale, (w.bottom - w.top) as f32 / self.scale)
+    }
+
+    /// The picture of the phone, on whole pixels.
+    fn screen_rect(&self) -> Rect {
+        let (mut w, mut h) = self.size();
+        let mut c = self.local((self.centre.0 as i32, self.centre.1 as i32));
+        if self.full {
+            let view = self.view();
+            let k = (view.w / w).min(view.h / h);
+            (w, h) = (w * k, h * k);
+            c = view.centre();
+        }
+        let whole = |v: f32| (v * self.scale).round() / self.scale;
+        rect(whole(c.0 - w / 2.0), whole(c.1 - h / 2.0), whole(w), whole(h))
+    }
+
+    fn body_rect(&self) -> Rect {
+        self.screen_rect().grown(BEZEL)
+    }
+
+    fn bar_rect(&self) -> Rect {
+        let view = self.view();
+        if self.full {
+            let w = (view.w - 20.0).min(460.0);
+            return rect((view.w - w) / 2.0, 14.0, w, BAR);
+        }
+        let body = self.body_rect();
+        let w = body.w.max(320.0).min(view.w - 4.0);
+        // Near the upper edge of the screen the island slides over the phone.
+        let top = (self.area.top - self.window.top) as f32 / self.scale + 4.0;
+        rect(body.centre().0 - w / 2.0, (body.y - BAR - 8.0).max(top), w, BAR)
+    }
+
+    fn buttons(&self) -> Vec<(Rect, Act, Kind)> {
+        let r = self.bar_rect();
+        let mut x = r.right() - CAPTION_W * 3.0;
+        let caption = |i: f32| rect(x + i * CAPTION_W, r.y, CAPTION_W, r.h);
+        let mut out = vec![(caption(0.0), Act::Minimize, Kind::Caption(Caption::Minimize)),
+                           (caption(1.0), Act::Full, Kind::Caption(Caption::Full)),
+                           (caption(2.0), Act::Close, Kind::Caption(Caption::Close))];
+        // Room for the line between them.
+        x -= 7.0;
+        let mut tools = vec![(Act::More, Icon::More),
+                             (Act::Pin, if self.config.flag("on_top") { Icon::Pinned } else { Icon::Pin })];
+        if self.state == State::Video {
+            tools.push((Act::Shot, Icon::Shot));
+        }
+        if matches!(self.state, State::Video | State::Locked | State::Connecting) {
+            tools.push((Act::Mute, if self.config.flag("muted") { Icon::Mute } else { Icon::Speaker }));
+        }
+        if self.controls() && r.w > 380.0 {
+            tools.push((Act::Search, Icon::Search));
+        }
+        for (act, icon) in tools {
+            x -= TOOL_W;
+            out.push((rect(x, r.centre().1 - 13.0, TOOL_W - 1.0, 26.0), act, Kind::Tool(icon)));
+        }
+        if self.recording.is_some() && !self.saving {
+            out.push((rect(r.x + 11.0, r.centre().1 - 11.0, 22.0, 22.0), Act::Record, Kind::Stop));
+            // Only with room for the time beside it.
+            if self.can_pause() && x - r.x > 112.0 {
+                out.push((rect(r.x + 38.0, r.centre().1 - 11.0, 22.0, 22.0), Act::Pause, Kind::Pause));
+            }
+        }
+        out
+    }
+
+    fn sides(&self) -> Vec<(Button, Rect)> {
+        let shown = self.config.flag("frame") && self.config.flag("sides");
+        if self.full || !shown || !matches!(self.state, State::Video | State::Locked) {
+            return Vec::new();
+        }
+        let r = self.body_rect();
+        let mut angle = self.input.rotation.rem_euclid(360);
+        if r.w > r.h && angle % 180 == 0 {
+            angle = 90;
+        }
+        let (w, h) = (r.w.min(r.h), r.w.max(r.h));
+        let (cx, cy) = r.centre();
+        SIDES.iter().map(|(button, from, length)| {
+            let x = if *button == Button::Lock { w / 2.0 - 2.5 } else { -w / 2.0 - 3.5 };
+            let (mut a, mut b) = ((x, (from - 0.5) * h), (x + 6.0, (from - 0.5 + length) * h));
+            for _ in 0..angle / 90 {
+                (a, b) = ((-a.1, a.0), (-b.1, b.0));
+            }
+            let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+            (*button, rect(cx + x, cy + y, (a.0 - b.0).abs(), (a.1 - b.1).abs()))
+        }).collect()
+    }
+
+    fn side_at(&self, pos: (f32, f32)) -> Option<Button> {
+        self.sides().into_iter().find(|(_, r)| r.grown(4.0).contains(pos)).map(|(button, _)| button)
+    }
+
+    fn button_at(&self, pos: (f32, f32)) -> Option<Act> {
+        if self.bar() < 0.3 {
+            return None;
+        }
+        self.buttons().into_iter().find(|(r, ..)| r.grown_xy(1.0, 5.0).contains(pos)).map(|(_, act, _)| act)
+    }
+
+    fn link_at(&self, pos: (f32, f32)) -> Option<Act> {
+        self.links.borrow().iter().find(|(r, _)| r.contains(pos)).map(|(_, act)| *act)
+    }
+
+    fn on_bar(&self, pos: (f32, f32)) -> bool {
+        self.bar() > 0.3 && self.bar_rect().contains(pos)
+    }
+
+    /// The border under the mouse. It follows the rounded outline of the phone.
+    fn edge_at(&self, pos: (f32, f32)) -> Option<(i32, i32)> {
+        if self.full || self.on_bar(pos) {
+            return None;
+        }
+        let video = self.state == State::Video;
+        if video && !self.config.flag("frame") {
+            return art::edge(self.screen_rect(), 0.0, 4.0, pos);
+        }
+        let (w, h) = self.size();
+        // The picture itself belongs to the phone.
+        art::edge(self.body_rect(), corner_radius(w, h) + BEZEL, if video { BEZEL } else { BEZEL + 2.0 }, pos)
+    }
+
+    fn controls(&self) -> bool {
+        self.state == State::Video && self.session.as_ref().is_some_and(Session::live)
+    }
+
+    /// The mouse is over the phone's screen and not over something of the window.
+    fn touches(&self, pos: (f32, f32)) -> bool {
+        self.controls() && self.question.is_none() && self.search.is_none() && self.pick.is_none()
+            && self.screen_rect().contains(pos)
+            && self.edge_at(pos).is_none() && self.button_at(pos).is_none() && !self.on_bar(pos)
+    }
+
+    fn point(&mut self, pos: (f32, f32)) {
+        let r = self.screen_rect();
+        self.input.point((((pos.0 - r.x) / r.w) as f64, ((pos.1 - r.y) / r.h) as f64), pos);
+    }
+
+    // ----------------------------------------------------------------------------------------------- drawing
+
+    fn bar(&self) -> f32 {
+        self.bar_from + (self.bar_goal - self.bar_from) * soft(motion::since(self.bar_since) / FADE)
+    }
+
+    fn spinning(&self) -> bool {
+        self.state == State::Connecting
+            || self.state == State::Pairing && self.pairing.as_ref().is_some_and(|p| p.stage == Stage::Waiting)
+    }
+
+    fn phase(&self) -> f32 {
+        let turn = if self.state == State::Connecting { 0.9 } else { 1.8 };
+        (self.born.elapsed().as_secs_f64() / turn).fract() as f32
+    }
+
+    fn look<'a>(&self, entry: Entry, touch: &'a dyn Fn(Act) -> motion::Touch) -> Look<'a> {
+        let wave = self.spinning() && motion::allowed();
+        Look {
+            entry, ground: soft(motion::since(self.show.ground) / GROW), touch,
+            wave: wave.then(|| (self.born.elapsed().as_secs_f64() / 2.4).fract() as f32),
+        }
+    }
+
+    /// Lets everything that moves follow what has happened. True while something is on its way.
+    fn follow(&mut self) -> bool {
+        let show = &mut self.show;
+        if let (Some(new), Some((old, _))) = (&self.toast, show.toast.shown())
+            && new.text != old.text
+        {
+            show.toast.again();
+        }
+        let over = self.hover.or(self.link_hover);
+        let pressed = if let Press::Act(act) = self.press { Some(act).filter(|act| over == Some(*act)) } else { None };
+        let entered = motion::since(show.entered);
+        let moves = [
+            show.search.follow(self.search.as_ref()),
+            self.search.as_ref().is_some_and(Search::moving),
+            show.question.follow(self.question.as_ref()),
+            show.toast.follow(self.toast.as_ref()),
+            show.pick.follow(self.pick.as_ref()),
+            show.over.follow(self.over.then_some(&())),
+            show.buttons.follow(over, pressed),
+            show.sides.follow(self.side_hover, self.side_down),
+            self.state != State::Video && !Entry(entered).over(),
+            self.state != State::Video && motion::since(show.ground) < GROW,
+            self.pairing.as_ref().is_some_and(|p| self.state == State::Pairing && !Entry(motion::since(p.since)).over()),
+            // Later the timer is enough, for a phone that is away for long.
+            self.state == State::Connecting && self.retry.is_none() && motion::allowed() && entered < 30.0,
+        ];
+        moves.contains(&true)
+    }
+
+    /// Draws what has changed. True when something still moves.
+    fn frame(&mut self) -> bool {
+        if self.lost {
+            return false;
+        }
+        let mut moving = false;
+        if unsafe { IsIconic(self.main) }.as_bool() {
+            self.dirty = false;
+        }
+        if self.dirty {
+            self.shape_window();
+            moving = self.morph.is_some_and(|t| motion::since(t) < MORPH)
+                || self.bar_from != self.bar_goal && motion::since(self.bar_since) < FADE;
+            if !moving {
+                self.morph = None;
+                self.from = self.to;
+                self.old = None;
+                self.bar_from = self.bar_goal;
+            }
+            moving |= self.follow();
+            if let Some(mut surface) = self.surface.take() {
+                let result = surface.draw(&self.kit, self.scale, moving, |p| self.paint(p));
+                self.surface = Some(surface);
+                self.check(result);
+            }
+            self.dirty = moving;
+        }
+        if let Some(menu) = &mut self.menu {
+            moving |= menu.frame(&self.kit, !moving);
+        }
+        moving
+    }
+
+    fn check(&mut self, result: Result<()>) {
+        if let Err(error) = result {
+            let gone = unsafe { self.kit.graphics.device.GetDeviceRemovedReason() }.is_err();
+            log!("window", "drawing failed: {:08x}, device gone: {gone}", error.code().0);
+            self.lost |= gone;
+        }
+    }
+
+    /// The graphics card was gone, for example after its driver was updated.
+    fn recover(&mut self) {
+        let Ok(kit) = Graphics::new().and_then(Kit::new) else { return };
+        let had_session = self.session.is_some();
+        self.end_session();
+        (self.menu, self.tip, self.old, self.back, self.ghost) = (None, None, None, None, None);
+        self.show.menus.clear();
+        self.show.search = Layer::new();
+        self.drop_picture();
+        self.shelf = Shelf::default();
+        self.surface = None;
+        self.kit = kit;
+        self.surface = Surface::new(&self.kit, self.main).ok();
+        self.lost = self.surface.is_none();
+        self.dirty = true;
+        if had_session {
+            self.start();
+        }
+    }
+
+    /// Clicks beside the phone go to what is behind the window.
+    fn shape_window(&mut self) {
+        let mut parts = Vec::new();
+        if !self.full && !self.resizing() {
+            let mut add = |r: Rect| {
+                let px = |v: f32| (v * self.scale).round() as i32;
+                parts.push(RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) });
+            };
+            if self.config.flag("frame") || self.state != State::Video {
+                add(self.body_rect().grown(26.0).moved(0.0, 7.0).united(&self.body_rect().grown(9.0)));
+            } else {
+                add(self.screen_rect().grown(9.0));
+            }
+            if self.bar_goal > 0.0 || self.bar() > 0.01 {
+                add(self.bar_rect().grown(17.0));
+            }
+        }
+        if parts == self.region {
+            return;
+        }
+        unsafe {
+            let whole = parts.iter().map(|r| CreateRectRgn(r.left, r.top, r.right, r.bottom)).reduce(|all, part| {
+                CombineRgn(Some(all), Some(all), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
+                all
+            });
+            // The region belongs to Windows from now on.
+            SetWindowRgn(self.main, whole, false);
+        }
+        self.region = parts;
+    }
+
+    fn content(&self, p: &Painter, r: Rect) {
+        let mut links = Links::new();
+        let touch = |act| self.show.buttons.of(act);
+        let look = self.look(Entry(motion::since(self.show.entered)), &touch);
+        match self.state {
+            State::Video => {
+                if let (Some(image), Some(picture)) = (&self.image, &self.picture) {
+                    p.picture(image, picture, r);
+                }
+            }
+            State::Waiting => links = screens::draw(p, r, &Screen::Waiting, &look),
+            State::Connecting => {
+                links = screens::draw(p, r, &Screen::Connecting {
+                    name: &self.phone_name, phase: self.phase(), again: self.retry.is_some(),
+                }, &look);
+            }
+            State::Pairing => {
+                if let Some(pairing) = &self.pairing {
+                    links = screens::draw(p, r, &Screen::Pairing {
+                        stage: &pairing.stage, phase: self.phase(), since: Entry(motion::since(pairing.since)),
+                    }, &look);
+                }
+            }
+            State::Locked => links = screens::draw(p, r, &Screen::Locked { back: self.back.as_ref(), busy: self.busy }, &look),
+            State::Failed => links = screens::draw(p, r, &Screen::Failed { detail: self.failure }, &look),
+        }
+        *self.links.borrow_mut() = links;
+    }
+
+    fn paint(&self, p: &Painter) {
+        let screen = self.screen_rect();
+        let mut shape = None;
+        if self.full {
+            p.block(self.view(), rgb(0));
+        } else if self.config.flag("frame") || self.state != State::Video {
+            let radius = corner_radius(screen.w, screen.h);
+            let body = self.body_rect();
+            p.shadow(body, radius + BEZEL, 26.0, 130, 7.0);
+            self.paint_sides(p, body);
+            p.fill(&p.kit.squircle(body, radius + BEZEL), BODY);
+            shape = Some(p.kit.squircle(screen, radius));
+        }
+        p.within(shape.as_ref(), 1.0, || {
+            let share = self.morph_share();
+            match &self.old {
+                Some(old) if share < 1.0 => {
+                    match old {
+                        Old::Picture(image, picture) => p.picture(image, picture, screen),
+                        Old::Still(bitmap) => p.bitmap(bitmap, screen, 1.0),
+                    }
+                    // The picture of the phone comes a little nearer.
+                    let size = if self.state == State::Video { 1.05 - 0.05 * share } else { 1.0 };
+                    p.within(None, share, || p.sized(screen.centre(), size, || self.content(p, screen)));
+                }
+                _ => self.content(p, screen),
+            }
+            let show = &self.show;
+            if let Some((search, share)) = show.search.shown() {
+                search.draw(p, screen, &self.shelf, share);
+            }
+            if let Some((pick, share)) = show.pick.shown() {
+                p.within(None, share, || art::choice(p, screen, pick.area().map(|a| {
+                    rect(screen.x + a.x * screen.w, screen.y + a.y * screen.h, a.w * screen.w, a.h * screen.h)
+                })));
+            }
+            if let Some((q, share)) = show.question.shown() {
+                let touch = |act| show.buttons.of(act);
+                let look = Look { ground: 1.0, ..self.look(show.question.entry(), &touch) };
+                p.within(None, share, || {
+                    let links = screens::question(p, screen, q.title, q.text, q.yes, &look);
+                    if self.question.is_some() {
+                        *self.links.borrow_mut() = links;
+                    }
+                });
+            }
+            if let Some((_, share)) = show.over.shown() {
+                let text = tr("Отпустите, чтобы отправить на iPhone");
+                p.within(None, share, || art::welcome(p, screen, corner_radius(screen.w, screen.h), text, share));
+            }
+            if let Some((toast, share)) = show.toast.shown() {
+                let r = self.toast_rect(p.kit, &toast.text);
+                p.within(None, share, || {
+                    p.at(0.0, (1.0 - share) * 22.0, (1.0, 1.0), || {
+                        p.sized(r.centre(), 0.9 + 0.1 * share, || art::toast(p, r, &toast.text));
+                    });
+                });
+            }
+        });
+        let bar = self.bar();
+        if bar > 0.01 {
+            if bar < 1.0 {
+                p.within(None, bar, || p.at(0.0, (1.0 - bar) * if self.full { -12.0 } else { 8.0 }, (1.0, 1.0), || self.paint_bar(p)));
+            } else {
+                self.paint_bar(p);
+            }
+        }
+    }
+
+    fn toast_rect(&self, kit: &Kit, text: &str) -> Rect {
+        art::toast_rect(kit.width(text, 13.0, 600), self.screen_rect())
+    }
+
+    /// Slim keys of the same dark metal as the body, which covers their inner part.
+    fn paint_sides(&self, p: &Painter, body: Rect) {
+        let (cx, cy) = body.centre();
+        for (button, mut r) in self.sides() {
+            let tall = r.h > r.w;
+            let touch = self.show.sides.of(button);
+            let depth = 1.8 * touch.press;
+            let (x, y) = (depth.copysign(cx - r.centre().0), depth.copysign(cy - r.centre().1));
+            r = if tall { r.moved(x, 0.0) } else { r.moved(0.0, y) };
+            let (centre, end) = ((46.0 + 28.0 * touch.over) as u8, (22.0 + 18.0 * touch.over) as u8);
+            let grey = |v: u8| Colour(v, v, v + 2, 255);
+            p.metal(r, 1.8, &[(0.0, grey(end)), (0.12, grey(centre)), (0.88, grey(centre)), (1.0, grey(end))]);
+        }
+    }
+
+    fn paint_bar(&self, p: &Painter) {
+        let (r, dark) = (self.bar_rect(), art::is_dark());
+        let mut ink = art::island(p, r, dark, !self.full);
+        let (mut left, mut right) = (r.x + 14.0, r.right());
+        for (place, act, kind) in self.buttons() {
+            let touch = self.show.buttons.of(act);
+            match kind {
+                Kind::Stop | Kind::Pause => {
+                    left = left.max(place.right() + 8.0);
+                    if act == Act::Record {
+                        art::stop_button(p, place, touch);
+                    } else {
+                        art::pause_button(p, place, self.paused.is_some(), dark, touch);
+                    }
+                    continue;
+                }
+                Kind::Caption(name) => {
+                    let other = name == Caption::Full && self.full;
+                    art::caption_button(p, r, place, name, ink, dark, touch, other, self.scale);
+                }
+                Kind::Tool(icon) => {
+                    let on = act == Act::Pin && self.config.flag("on_top") || act == Act::Search && self.search.is_some();
+                    art::tool_button(p, place, icon, if on { BLUE } else { ink }, dark, touch);
+                }
+            }
+            right = right.min(place.x);
+        }
+        p.block(rect(r.right() - 3.0 * CAPTION_W - 4.0, r.centre().1 - 8.0, 1.0, 16.0), ink.alpha(46));
+        let name = self.config.text("phone");
+        let idle = matches!(self.state, State::Waiting | State::Failed | State::Pairing);
+        let mut title = if idle { "OpenMirroring" } else if name.is_empty() { "iPhone" } else { name }.to_string();
+        let room = right - 5.0 - left;
+        if self.saving {
+            title = tr("Сохранение…").into();
+            ink = ALARM;
+        } else if let Some(clock) = &self.clock {
+            title = format!("{} {clock}", tr(if self.paused.is_some() { "Пауза" } else { "Запись" }));
+            if p.kit.width(&title, 13.0, 600) > room {
+                title.clone_from(clock);
+            }
+            ink = if self.paused.is_some() { art::resting(dark) } else { ALARM };
+        }
+        p.text(rect(left, r.y, room, r.h - 1.0), &title, 13.0, 600, ink, Align::Left);
+    }
+
+    // ------------------------------------------------------------------------------------------------ states
+
+    /// Keeps what is on the screen now for the soft change.
+    fn snapshot(&mut self) {
+        self.old = match (self.state, &self.image, &self.picture) {
+            (State::Video, Some(image), Some(picture)) => Some(Old::Picture(image.clone(), picture.clone())),
+            (State::Video, ..) => None,
+            _ => {
+                let (w, h) = self.size();
+                let px = |v: f32| (v * self.scale).round().max(1.0) as u32;
+                let still = self.kit.offscreen(px(w), px(h), self.scale, |p| self.content(p, rect(0.0, 0.0, w, h)));
+                still.ok().map(Old::Still)
+            }
+        };
+    }
+
+    fn go(&mut self, state: State) {
+        self.snapshot();
+        self.show.entered = motion::now();
+        if matches!(self.state, State::Video | State::Locked) {
+            self.show.ground = motion::now();
+        }
+        self.state = state;
+        if state != State::Video {
+            self.search = None;
+            self.end_pick();
+        }
+        self.back = match (&self.picture, state) {
+            (Some(picture), State::Locked) => self.kit.blurred(picture),
+            _ => None,
+        };
+        self.keep_awake();
+        self.start_morph();
+    }
+
+    fn keep_awake(&self) {
+        // Not for hours beside a phone that is gone.
+        let on = matches!(self.state, State::Video | State::Connecting | State::Pairing) && self.retry.is_none();
+        let mut flags = ES_CONTINUOUS;
+        if on {
+            flags |= ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED;
+        }
+        unsafe { SetThreadExecutionState(flags) };
+    }
+
+    fn say(&mut self, text: &str) {
+        self.say_with(text, None);
+    }
+
+    fn say_with(&mut self, text: &str, act: Option<Act>) {
+        self.toast = Some(Toast { text: tr(text).into(), act, until: Instant::now() + Duration::from_millis(3500) });
+        self.dirty = true;
+    }
+
+    fn drop_picture(&mut self) {
+        (self.picture, self.image) = (None, None);
+        self.dirty = true;
+    }
+
+    /// Connects, as soon as an earlier session is really over.
+    fn start(&mut self) {
+        if self.session.is_some() || self.start_next {
+            return;
+        }
+        self.retry = None;
+        // What was copied before this connection is not sent to the phone.
+        (self.shared, self.synced) = (unsafe { GetClipboardSequenceNumber() }, false);
+        self.begin();
+    }
+
+    fn begin(&mut self) {
+        (self.pairing, self.paired_at) = (None, None);
+        let name = self.config.text("phone");
+        self.phone_name = if name.is_empty() { "iPhone" } else { name }.into();
+        self.busy = false;
+        self.connecting_since = Instant::now();
+        if self.state != State::Connecting {
+            self.go(State::Connecting);
+        }
+        self.drop_picture();
+        if self.ending.is_empty() { self.open_session() } else { self.start_next = true }
+    }
+
+    fn open_session(&mut self) {
+        self.number += 1;
+        let number = self.number;
+        let post = self.post.clone();
+        let (player, feed) = Player::start(self.kit.graphics.clone(), self.config.flag("gpu"),
+            move || post.send(News::Picture(number)));
+        let sound = Sound::start(self.config.flag("muted"));
+        let (play, post) = (sound.clone(), self.post.clone());
+        // Turned down, and then the last connection broke off.
+        let dimmed = self.config.get("dimmed").as_i64().map(|level| (level >= 0).then_some(level));
+        let outputs = Outputs {
+            feed, sound: Box::new(move |data| play.packet(data)), want_key: player.want_key.clone(),
+        };
+        self.session = Some(Session::start(dimmed, outputs, Arc::new(move |event| post.send(News::Session(number, event)))));
+        (self.player, self.sound) = (Some(player), Some(sound));
+    }
+
+    fn end_session(&mut self) {
+        self.number += 1;
+        self.start_next = false;
+        if let Some(session) = self.session.take() {
+            session.stop();
+            self.ending.push(session);
+        }
+        // The film is completed by itself, and then it says so.
+        if let Some(recorder) = self.recorder.take() {
+            self.finishing.push(recorder.stop());
+        }
+        self.record_number += 1;
+        (self.player, self.sound, self.recording, self.saving, self.clock) = (None, None, None, false, None);
+        self.search = None;
+        self.end_pick();
+        (self.hold, self.dropped) = (None, None);
+        self.front.clear();
+        if std::mem::take(&mut self.giving) || self.paste.take().is_some() {
+            self.toast = None;
+        }
+        self.over = false;
+        self.shelf = Shelf::default();
+        self.input.forget();
+        self.side_down = None;
+        (self.outside, self.grab, self.before, self.ghost) = (None, None, None, None);
+        if matches!(self.press, Press::Touch | Press::Grab | Press::Side(_)) {
+            self.press = Press::None;
+        }
+    }
+
+    /// The finger is held beside the phone: what is on its screen comes along to the computer.
+    fn start_grab(&mut self) {
+        self.outside = None;
+        if self.grab.is_some() || !self.controls() {
+            return;
+        }
+        let start = self.input.start().map(|(start, _)| start);
+        let screen = self.before.take().or_else(|| self.kit.screenshot(self.picture.as_ref()?));
+        let photo = start.zip(screen.as_ref()).and_then(|(start, screen)| {
+            tile::find(screen, start).map_err(|why| log!("grab", "no gallery in {} x {}: {why}", screen.width, screen.height)).ok()
+        });
+        // A file in a folder is only copied by its menu.
+        let thing = start.zip(screen.as_ref()).filter(|_| photo.is_none()).and_then(|(start, screen)| tile::item(screen, start));
+        let files = ["documentsapp", "files"].iter().any(|name| self.front.to_lowercase().contains(name));
+        self.input.take_back();
+        self.flush();
+        self.hold = start.filter(|_| photo.is_none()).map(|place| Hold { place, look: None, tries: 0 });
+        if self.hold.is_some() && (thing.is_some() || files) {
+            self.open_its_menu();
+        } else {
+            let (open, close) = start.filter(|_| photo.is_some()).map(|start| self.input.open_and_close(start)).unwrap_or_default();
+            if let Some(session) = &self.session {
+                session.send_after(Command::Grab { folder: waiting_folder(), open, close }, Duration::from_millis(180));
+            }
+        }
+        self.ghost = start.zip(screen).and_then(|(start, screen)| {
+            let shown = photo.or(thing).or_else(|| tile::open(&screen, start))?;
+            self.ghost_of(&screen, shown)
+        });
+        (self.press, self.grab, self.shape) = (Press::Grab, Some(None), Shape::Arrow);
+        self.set_cursor();
+        if self.ghost.is_none() {
+            self.say_until_files();
+        }
+    }
+
+    /// Holds the finger on the file until the menu is there.
+    fn open_its_menu(&mut self) {
+        let Some(hold) = &mut self.hold else { return };
+        // Together with what brings the finger back before.
+        (hold.look, hold.tries) = (Some(Instant::now() + Duration::from_millis(2300)), hold.tries + 1);
+        self.input.hold(hold.place);
+        self.flush();
+    }
+
+    /// Reads the menu that should be open now.
+    fn read_its_menu(&mut self) {
+        let screen = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture));
+        let (Some(hold), Some(screen)) = (&mut self.hold, screen) else { return };
+        hold.look = None;
+        let (post, number) = (self.post.clone(), self.number);
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let found = reader::find(&screen, &reader::COPY).unwrap_or_else(|error| {
+                log!("grab", "cannot read the screen: {:08x}", error.code().0);
+                None
+            });
+            post.send(News::Entry(number, found));
+        });
+    }
+
+    fn on_entry(&mut self, found: Option<(f64, f64)>) {
+        let Some(hold) = &mut self.hold else { return };
+        log!("grab", "copy in the menu: {}, look {}", found.is_some(), hold.tries);
+        match found {
+            Some(place) => {
+                self.hold = None;
+                let touches = self.input.tap(place);
+                self.send(Command::GrabBy { folder: waiting_folder(), touches });
+            }
+            // The menu may still be growing.
+            None if hold.tries < 3 => (hold.look, hold.tries) = (Some(Instant::now() + Duration::from_millis(500)), hold.tries + 1),
+            None => {
+                self.hold = None;
+                // A tap beside a menu closes it.
+                for (command, delay) in self.input.tap((0.02, 0.5)) {
+                    self.input.out.push((command, delay));
+                }
+                self.on_files(Vec::new());
+            }
+        }
+    }
+
+    fn say_until_files(&mut self) {
+        self.say_long("Беру с iPhone…");
+    }
+
+    /// Stays until something else is said.
+    fn say_long(&mut self, text: &str) {
+        self.say(text);
+        if let Some(toast) = &mut self.toast {
+            toast.until += Duration::from_secs(240);
+        }
+    }
+
+    /// Sends files to the phone; the app on its screen pastes them when they are there.
+    fn give(&mut self, files: Vec<PathBuf>, at: (i32, i32)) {
+        if !self.controls() {
+            return;
+        }
+        if self.giving {
+            self.say("Дождитесь окончания отправки");
+            return;
+        }
+        let files: Vec<PathBuf> = files.into_iter().filter(|file| file.is_file()).collect();
+        if files.is_empty() {
+            self.say("Папки отправить нельзя, только файлы");
+            return;
+        }
+        let (screen, pos) = (self.screen_rect(), self.local(at));
+        self.dropped = screen.contains(pos).then_some((((pos.0 - screen.x) / screen.w) as f64, ((pos.1 - screen.y) / screen.h) as f64));
+        (self.giving, self.search, self.paste) = (true, None, None);
+        to_front(self.main);
+        self.send(Command::Give(files));
+        self.say_long("Отправляю на iPhone…");
+    }
+
+    /// Where the field for a message should be, when there is one.
+    fn field(&self) -> Option<(f64, f64)> {
+        // Dropped right onto it.
+        let dropped = self.dropped.filter(|(_, y)| (0.86..=0.97).contains(y));
+        dropped.or_else(|| (front::is_chat(&self.front) && self.source.1 > self.source.0).then_some((0.42, 0.935)))
+    }
+
+    /// The next step on the way of the files into the app: Cmd+V, and a look whether the screen has changed. If not,
+    /// no field has the cursor. Then the program taps the field, and if that does not help either, the user does.
+    fn go_on_pasting(&mut self) {
+        let Some(mut paste) = self.paste.take() else { return };
+        if !self.controls() {
+            self.toast = None;
+            return;
+        }
+        let now = Instant::now();
+        if now < paste.at {
+            self.paste = Some(paste);
+            return;
+        }
+        let screen = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture));
+        match paste.step {
+            Step::Ready => {
+                self.input.stroke(0x19, input::CMD);
+                (paste.step, paste.at, paste.before) = (Step::Sent, now + Duration::from_millis(1300), screen);
+                paste.tries += 1;
+            }
+            Step::Sent => {
+                let share = paste.before.as_ref().zip(screen.as_ref()).map_or(1.0, |(a, b)| differs(a, b));
+                log!("paste", "try {}: {:.1} % of the screen changed", paste.tries, share * 100.0);
+                if share >= CHANGED {
+                    self.say("Вставлено на iPhone");
+                    return;
+                }
+                match self.field() {
+                    Some(place) if paste.tries == 1 => {
+                        let tap = self.input.tap(place);
+                        self.input.out.extend(tap);
+                        (paste.step, paste.at) = (Step::Ready, now + Duration::from_millis(800));
+                    }
+                    _ if paste.tries < 3 => {
+                        self.say_long(ASK_FIELD);
+                        (paste.step, paste.at, paste.tries) = (Step::Asked, now + Duration::from_secs(40), 2);
+                    }
+                    _ => {
+                        self.say("Приложение не взяло файл из буфера. Удерживайте поле и выберите «Вставить»");
+                        return;
+                    }
+                }
+            }
+            Step::Asked => {
+                (self.toast, self.dirty) = (None, true);
+                return;
+            }
+        }
+        self.paste = Some(paste);
+    }
+
+    /// What turns the phone up again, None when it is not turned down.
+    fn undim(&self) -> Option<Job> {
+        self.config.get("dimmed").as_i64().map(|level| Job::Undim((level >= 0).then_some(level)))
+    }
+
+    /// This part of the screen at the mouse, as large as there, but not larger than a photo of a gallery.
+    fn ghost_of(&self, screen: &Pixels, from: Rect) -> Option<Ghost> {
+        let k = (self.screen_rect().w / screen.width as f32).min(170.0 / from.w.max(from.h));
+        let part = tile::part(screen, from);
+        let bitmap = self.kit.bitmap(part.width, part.height, Some(&part.data), false).ok()?;
+        Ghost::show(&self.kit, self.main, self.scale, &bitmap, (from.w * k, from.h * k), cursor()).ok()
+    }
+
+    fn on_files(&mut self, files: Vec<PathBuf>) {
+        // Nothing was selected, and no photo is open.
+        if files.is_empty() && self.grab.is_some() && self.hold.as_ref().is_some_and(|hold| hold.tries == 0) {
+            self.open_its_menu();
+            return;
+        }
+        self.hold = None;
+        let Some(released) = self.grab.take() else {
+            files.iter().for_each(|file| drop(std::fs::remove_file(file)));
+            return;
+        };
+        (self.toast, self.ghost, self.dirty) = (None, None, true);
+        let held = unsafe { GetAsyncKeyState(0x01) < 0 || GetAsyncKeyState(0x02) < 0 };
+        match released {
+            Some(Released::Here) if files.is_empty() => {}
+            _ if files.is_empty() => {
+                if self.press == Press::Grab {
+                    self.press = Press::None;
+                }
+                self.say("Нечего забрать. Выделите файл или откройте фото и потяните ещё раз");
+            }
+            None if held => self.carry = Some(files),
+            Some(Released::Here) => files.iter().for_each(|file| drop(std::fs::remove_file(file))),
+            Some(Released::Desktop) if put_away(&files, &known_folder(&FOLDERID_Desktop)) => {
+                self.say("Сохранено на рабочий стол");
+            }
+            _ => {
+                if self.press == Press::Grab {
+                    self.press = Press::None;
+                }
+                put_away(&files, &records_folder());
+                self.say_with("Сохранено в «Изображения»", Some(Act::Folder));
+            }
+        }
+    }
+
+    /// The phone is gone. It is tried again by itself, first quickly and then now and then.
+    fn lose(&mut self) {
+        let now = Instant::now();
+        let since = self.retry.take().map(|retry| retry.since);
+        self.end_session();
+        if self.state != State::Pairing {
+            let passed = since.map_or(0, |t| now.duration_since(t).as_secs());
+            let pause = match passed {
+                // Just now everything was fine, unless it breaks off again and again.
+                _ if since.is_none() => if now.duration_since(self.live_at).as_secs() < 20 { 5000 } else { 800 },
+                0..120 => 3000,
+                120..600 => 10_000,
+                _ => 30_000,
+            };
+            if passed < PATIENCE {
+                self.retry = Some(Retry { since: since.unwrap_or(now), at: Some(now + Duration::from_millis(pause)) });
+                if self.state == State::Connecting { self.keep_awake() } else { self.go(State::Connecting) }
+            } else {
+                self.go(State::Waiting);
+            }
+        }
+        self.drop_picture();
+    }
+
+    fn fail(&mut self, text: &'static str) {
+        // Before the phone is back, every attempt fails.
+        if self.retry.is_some() && text != NO_PAIR {
+            return self.lose();
+        }
+        self.retry = None;
+        self.end_session();
+        if self.state != State::Pairing {
+            self.failure = text;
+            self.go(State::Failed);
+        }
+        self.drop_picture();
+    }
+
+    fn show_pair(&mut self) {
+        if self.session.as_ref().is_some_and(Session::live) {
+            self.say("iPhone уже подключён");
+            return;
+        }
+        // An attempt to connect cannot succeed yet.
+        self.retry = None;
+        self.end_session();
+        self.start_pairing();
+        self.go(State::Pairing);
+    }
+
+    fn start_pairing(&mut self) {
+        self.pair_number += 1;
+        let (number, post) = (self.pair_number, self.post.clone());
+        let (halt, halted) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            let tell = post.clone();
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime.block_on(async {
+                    tokio::select! {
+                        _ = pair::create(move |stage| tell.send(News::Pair(number, stage))) => {}
+                        _ = halted => {}
+                    }
+                }),
+                Err(_) => post.send(News::Pair(number, Stage::Failed)),
+            }
+        });
+        self.pairing = Some(Pairing { stage: Stage::Waiting, since: motion::now(), _halt: halt });
+        self.paired_at = None;
+        self.dirty = true;
+    }
+
+    // -------------------------------------------------------------------------------------------------- news
+
+    fn read_news(&mut self) {
+        while let Ok(news) = self.news.try_recv() {
+            // An ending session turns the phone up again, too.
+            if matches!(news, News::Session(_, Event::Tool(Job::Undim(_), Some(_)))) {
+                self.config.set("dimmed", serde_json::Value::Null);
+            }
+            match news {
+                News::Drag(drag) => {
+                    (self.over, self.dirty) = (drag == Drag::Over, true);
+                    if let Drag::Dropped(files, at) = drag {
+                        self.give(files, at);
+                    }
+                }
+                News::Picture(number) if number == self.number => self.on_picture(),
+                News::Session(number, event) if number == self.number => self.on_event(event),
+                News::Pair(number, stage) if number == self.pair_number => {
+                    if stage == Stage::Done {
+                        self.paired_at = Some(Instant::now() + Duration::from_millis(1200));
+                    }
+                    if let Some(pairing) = &mut self.pairing {
+                        (pairing.stage, pairing.since) = (stage, motion::now());
+                    }
+                    self.dirty = true;
+                }
+                News::Shot(Some(image)) if board::set_image(self.main, &image) => {
+                    self.say("Скопировано в буфер обмена");
+                }
+                News::Copied(number, image) if number == self.number => {
+                    if image.is_some_and(|image| board::set_image(self.main, &image)) {
+                        self.copied();
+                    } else {
+                        self.say("Не удалось прочитать изображение");
+                    }
+                }
+                News::Board(number, version, Some(clip)) if number == self.number => self.on_board(version, clip),
+                News::Words(number, words) if number == self.number => match words {
+                    Ok(words) if board::set_text(self.main, &words) => self.say("Текст скопирован"),
+                    Ok(_) => self.say("Не удалось прочитать изображение"),
+                    Err(text) => self.say(text),
+                },
+                News::Entry(number, found) if number == self.number => self.on_entry(found),
+                News::Record(number, told) => self.on_record(number == self.record_number, told),
+                _ => {}
+            }
+        }
+    }
+
+    fn on_picture(&mut self) {
+        // While words are being chosen the picture stands still.
+        if self.pick.is_some() {
+            return;
+        }
+        let Some(new) = self.player.as_ref().and_then(Player::take) else { return };
+        if !matches!(self.state, State::Connecting | State::Video | State::Locked) {
+            return;
+        }
+        self.show(new);
+    }
+
+    fn show(&mut self, new: Picture) {
+        self.busy = false;
+        self.input.rotation = new.rotation;
+        let first = self.state != State::Video;
+        let ratio = |s: (u32, u32)| s.0 as f32 / s.1.max(1) as f32;
+        if first || (ratio(new.size) - ratio(self.source)).abs() > 0.01 {
+            self.snapshot();
+            if first {
+                self.bar_until = Instant::now() + Duration::from_millis(2500);
+            }
+            (self.state, self.source) = (State::Video, new.size);
+            self.back = None;
+            self.keep_awake();
+            self.start_morph();
+        }
+        self.source = new.size;
+        self.image = self.kit.source(&new);
+        self.picture = Some(new);
+        self.dirty = true;
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Progress(text) => {
+                if self.state == State::Connecting {
+                    self.phone_name = text.into();
+                    self.dirty = true;
+                }
+            }
+            Event::Device(name) => {
+                self.config.set("phone", name);
+                self.dirty = true;
+            }
+            Event::Live => {
+                self.ask_apps();
+                (self.retry, self.live_at) = (None, Instant::now());
+                self.keep_awake();
+            }
+            Event::Suspended(silent) => {
+                self.busy = false;
+                if silent {
+                    self.input.up();
+                    self.side_release();
+                    if self.state == State::Video {
+                        self.go(State::Locked);
+                    }
+                }
+            }
+            Event::Busy => {
+                self.busy = self.state == State::Locked;
+                self.dirty = true;
+            }
+            Event::Notice(text) => self.say(text),
+            Event::Clip(clip) => self.on_clip(clip),
+            Event::ClipFailed(by_itself) => {
+                (self.shared, self.synced) = (u32::MAX, false);
+                if !by_itself {
+                    self.say("Ошибка буфера. Проверьте подключение и разблокируйте iPhone");
+                }
+            }
+            Event::Front(app) => self.front = app,
+            Event::Tool(job, outcome) => self.on_tool(job, outcome),
+            Event::Apps(list) => {
+                match list {
+                    Some(list) => (self.shelf.apps, self.shelf.failed) = (Some(list), false),
+                    None => self.shelf.failed = true,
+                }
+                if let Some(search) = &mut self.search {
+                    search.update(&self.shelf);
+                }
+                self.want_icons();
+                self.dirty = true;
+            }
+            Event::Icon(id, data) => {
+                let icon = board::decode(&data).ok().and_then(|pixels| self.bitmap(pixels));
+                self.shelf.icons.insert(id, icon);
+                self.dirty |= self.search.is_some();
+            }
+            Event::Grabbed(files) => self.on_files(files),
+            Event::Given(problem) => {
+                self.giving = false;
+                // The phone has the files on its clipboard instead of what was copied here.
+                self.synced = false;
+                match problem {
+                    Some(problem) => self.say(problem),
+                    None => {
+                        self.paste = Some(Paste { step: Step::Ready, at: Instant::now(), tries: 0, before: None });
+                        self.go_on_pasting();
+                    }
+                }
+            }
+            Event::Opened(opened) => {
+                if !opened {
+                    self.say("Не удалось открыть приложение. Разблокируйте iPhone");
+                }
+            }
+            Event::Ended(Some(reason)) => self.fail(reason),
+            Event::Ended(None) => self.lose(),
+        }
+    }
+
+    fn bitmap(&self, mut pixels: Pixels) -> Option<ID2D1Bitmap1> {
+        for p in pixels.data.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            p[..3].iter_mut().for_each(|v| *v = (*v as u32 * a / 255) as u8);
+        }
+        self.kit.bitmap(pixels.width, pixels.height, Some(&pixels.data), false).ok()
+    }
+
+    fn on_tool(&mut self, job: Job, outcome: Option<Outcome>) {
+        self.dirty = true;
+        let Some(outcome) = outcome else {
+            let name = match job {
+                Job::Dim | Job::Undim(_) => "Яркость iPhone",
+                Job::RecordStart => "Запись MP4",
+                Job::RecordStop(_) => "Сохранение MP4",
+            };
+            if matches!(job, Job::RecordStop(_)) {
+                (self.saving, self.recording, self.clock) = (false, None, None);
+            }
+            self.say(&format!("{} · {}", tr("Не выполнено"), tr(name)));
+            return;
+        };
+        match (job, outcome) {
+            (_, Outcome::Dimmed(before)) => {
+                self.config.set("dimmed", before.unwrap_or(-1));
+                self.say("Экран iPhone затемнён");
+            }
+            (Job::Undim(_), _) => self.say("Яркость iPhone возвращена"),
+            (_, Outcome::File(_)) => {
+                self.saved();
+            }
+            (Job::RecordStart, _) => {
+                (self.recording, self.paused) = (Some(Instant::now()), None);
+                self.say("Запись экрана началась");
+            }
+            _ => {}
+        }
+    }
+
+    // --------------------------------------------------------------------------------------------- recording
+
+    /// Where the pictures and the sound go besides the window.
+    fn tap(&self) {
+        let tap = self.recorder.as_ref().map(Recorder::tap);
+        if let Some(player) = &self.player {
+            player.tap(tap.clone());
+        }
+        if let Some(sound) = &self.sound {
+            sound.tap(tap);
+        }
+    }
+
+    fn record(&mut self) {
+        if self.saving {
+            return;
+        }
+        if self.recording.is_some() {
+            self.saving = true;
+            if let Some(recorder) = self.recorder.take() {
+                self.tap();
+                self.finishing.push(recorder.stop());
+            } else {
+                self.job(Job::RecordStop(records_folder()));
+                self.say("Сохраняю MP4");
+            }
+            return;
+        }
+        let Some(picture) = self.picture.clone().filter(|_| self.controls()) else { return };
+        self.record_number += 1;
+        let (number, post) = (self.record_number, self.post.clone());
+        self.recorder = Recorder::start(self.kit.graphics.clone(), picture, records_folder(),
+            move |told| post.send(News::Record(number, told)));
+        if self.recorder.is_none() {
+            self.job(Job::RecordStart);
+            return;
+        }
+        self.tap();
+        (self.recording, self.paused) = (Some(Instant::now()), None);
+        self.say("Запись экрана началась");
+    }
+
+    /// The phone itself records without a pause.
+    fn can_pause(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    fn pause(&mut self) {
+        let Some(since) = self.recording.filter(|_| self.can_pause() && !self.saving) else { return };
+        let now = Instant::now();
+        match self.paused.take() {
+            // The time of the pause does not count.
+            Some(from) => self.recording = Some(since + now.duration_since(from)),
+            None => self.paused = Some(now),
+        }
+        if let Some(recorder) = &self.recorder {
+            recorder.pause(self.paused.is_some());
+        }
+        self.dirty = true;
+    }
+
+    /// `current`: it is about the recording that is shown, not about an earlier one.
+    fn on_record(&mut self, current: bool, told: Told) {
+        if current {
+            self.recorder = None;
+            self.tap();
+        }
+        match told {
+            Told::Saved if current => self.saved(),
+            // The session is over, but the film is there.
+            Told::Saved => self.say_with("Запись MP4 сохранена", Some(Act::Folder)),
+            Told::Failed if current && !self.saving => {
+                // Then the phone has to do it.
+                (self.recording, self.clock) = (None, None);
+                self.job(Job::RecordStart);
+            }
+            _ => {
+                if current {
+                    (self.saving, self.recording, self.clock) = (false, None, None);
+                }
+                self.say("Не удалось сохранить запись");
+            }
+        }
+    }
+
+    fn saved(&mut self) {
+        (self.saving, self.recording, self.clock) = (false, None, None);
+        self.say_with("Запись MP4 сохранена", Some(Act::Folder));
+    }
+
+    // --------------------------------------------------------------------------------------------- clipboard
+
+    /// Something was copied on the phone.
+    fn on_clip(&mut self, clip: Clip) {
+        if self.session.is_none() {
+            return;
+        }
+        match clip {
+            Clip::Text(text) => {
+                if board::set_text(self.main, &text) {
+                    self.copied();
+                } else {
+                    log!("clipboard", "Windows does not take the text");
+                }
+            }
+            Clip::Image(data) => {
+                let (post, number) = (self.post.clone(), self.number);
+                std::thread::spawn(move || {
+                    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                    post.send(News::Copied(number, board::decode(&data).and_then(|pixels| pixels.prepare()).ok()));
+                });
+            }
+        }
+    }
+
+    fn copied(&mut self) {
+        (self.shared, self.synced) = (unsafe { GetClipboardSequenceNumber() }, true);
+        self.say("Скопировано с iPhone");
+    }
+
+    fn fetch_clip(&mut self) {
+        if self.controls() {
+            self.send(Command::Take);
+        }
+    }
+
+    /// Something may have been copied in Windows. It is read on another thread, because the program it comes from may
+    /// be slow to hand it over.
+    fn look_at_board(&mut self) {
+        let version = unsafe { GetClipboardSequenceNumber() };
+        if version == self.shared {
+            self.board_at = None;
+            return;
+        }
+        // A file for the phone must not be replaced before it is pasted, and what is being taken must not either.
+        if !self.controls() || self.giving || self.grab.is_some() || self.paste.is_some() {
+            return;
+        }
+        (self.board_at, self.shared, self.synced) = (None, version, false);
+        let (post, number) = (self.post.clone(), self.number);
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let nobody = HWND::default();
+            let clip = if board::private(nobody) { None } else { board::read(nobody) };
+            post.send(News::Board(number, version, clip));
+        });
+    }
+
+    fn on_board(&mut self, version: u32, clip: Clip) {
+        // Meanwhile there may be something newer, or it was pasted already.
+        if self.shared != version || self.synced || !self.controls() {
+            return;
+        }
+        let large = match &clip {
+            Clip::Text(text) => text.len() > MOST_TEXT,
+            Clip::Image(data) => data.len() > MOST_IMAGE,
+        };
+        if large {
+            log!("clipboard", "too large to go to the phone by itself");
+            return;
+        }
+        self.send(Command::Put(clip, true));
+        self.synced = true;
+    }
+
+    /// Ctrl+V, or the same without pasting.
+    fn push_board(&mut self, paste: bool) {
+        if !self.controls() {
+            return;
+        }
+        let version = unsafe { GetClipboardSequenceNumber() };
+        if paste && self.synced && self.shared == version {
+            // The phone has it already.
+            self.input.stroke(0x19, input::CMD);
+            return;
+        }
+        match board::read(self.main) {
+            Some(clip) => {
+                self.send(if paste { Command::Paste(clip) } else { Command::Put(clip, false) });
+                (self.shared, self.synced) = (version, true);
+            }
+            None => self.say("Буфер Windows пуст"),
+        }
+    }
+    // -------------------------------------------------------------------------------------- the phone itself
+
+    fn send(&mut self, command: Command) {
+        self.flush();
+        if let Some(session) = &self.session {
+            session.send(command);
+        }
+    }
+
+    fn job(&self, job: Job) {
+        if let Some(session) = &self.session {
+            session.job(job);
+        }
+    }
+
+    /// Hands touches and keys over to the connection.
+    fn flush(&mut self) {
+        for (command, delay) in self.input.out.drain(..) {
+            if let Some(session) = &self.session {
+                session.send_after(command, delay);
+            }
+        }
+    }
+
+    fn side_release(&mut self) {
+        if let Some(button) = self.side_down.take() {
+            self.send(Command::Button(button, Way::Up));
+            self.dirty = true;
+        }
+    }
+
+    fn check_layout(&mut self, now: bool) {
+        if self.session.as_ref().is_some_and(Session::live) {
+            let language = unsafe { GetKeyboardLayout(0) }.0 as usize as u16;
+            self.input.language(language, true, now);
+        }
+    }
+
+    fn ask_apps(&self) {
+        if let Some(session) = &self.session {
+            session.ask(Ask::List);
+        }
+    }
+
+    /// Asks for the icons that are in sight and not here yet.
+    fn want_icons(&mut self) {
+        let screen = self.screen_rect();
+        let (Some(search), Some(session)) = (&self.search, &self.session) else { return };
+        // The last one asked for comes first.
+        for app in search.visible(screen, &self.shelf).into_iter().rev() {
+            if !self.shelf.icons.contains_key(&app.id) {
+                session.ask(Ask::Icon(app.id.clone()));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------- mouse
+
+    fn left_down(&mut self, at: (i32, i32), double: bool) {
+        let pos = self.local(at);
+        let action = self.button_at(pos);
+        if self.question.is_some() {
+            self.press = self.link_at(pos).or(action.filter(|a| *a == Act::Minimize)).map_or(Press::None, Press::Act);
+            return;
+        }
+        let screen = self.screen_rect();
+        if action.is_none() && self.search.is_some() && screen.contains(pos) {
+            let inside = self.search.as_ref().is_some_and(|s| s.contains(screen, pos));
+            match self.search.as_ref().and_then(|s| s.at(screen, pos)) {
+                Some(act) => self.press = Press::Act(act),
+                None if inside => {
+                    if let Some(search) = &mut self.search {
+                        search.press(&self.kit, screen, pos);
+                    }
+                }
+                None => self.act(Act::Search),
+            }
+            return;
+        }
+        if let Some(pick) = self.pick.as_mut().filter(|_| action.is_none() && screen.contains(pos)) {
+            let at = ((pos.0 - screen.x) / screen.w, (pos.1 - screen.y) / screen.h);
+            (pick.from, pick.to, self.press) = (Some(at), at, Press::Pick);
+            return;
+        }
+        if let Some(side) = self.side_at(pos) {
+            self.side_release();
+            self.side_down = Some(side);
+            self.press = Press::Side(side);
+            self.send(Command::Button(side, Way::Down));
+            return;
+        }
+        if double && self.state == State::Video && action.is_none() && !self.touches(pos) {
+            self.act(Act::Full);
+            return;
+        }
+        let edge = if action.is_some() { None } else { self.edge_at(pos) };
+        let link = if edge.is_some() { None } else { self.link_at(pos) };
+        let toast = self.toast.as_ref().filter(|t| self.toast_rect(&self.kit, &t.text).contains(pos)).and_then(|t| t.act);
+        if let Some(act) = action.or(link).or(toast.filter(|_| edge.is_none())) {
+            self.press = Press::Act(act);
+        } else if let Some(edge) = edge {
+            let global = |p: (f32, f32)| (p.0 + self.window.left as f32 / self.scale, p.1 + self.window.top as f32 / self.scale);
+            let (body, (dx, dy)) = (self.body_rect(), (edge.0 as f32, edge.1 as f32));
+            let c = global(body.centre());
+            let anchor = (c.0 - dx * body.w / 2.0, c.1 - dy * body.h / 2.0);
+            let held = (anchor.0 + dx * body.w, anchor.1 + dy * body.h);
+            let mouse = (at.0 as f32 / self.scale, at.1 as f32 / self.scale);
+            self.settle();
+            self.press = Press::Resize { edge, anchor, offset: (mouse.0 - held.0, mouse.1 - held.1), size: self.size() };
+            self.sync();
+        } else if self.touches(pos) {
+            self.point(pos);
+            self.input.press();
+            self.press = Press::Touch;
+            (self.touched, self.before) = (Instant::now(), None);
+        } else {
+            self.press = Press::Drag { from: at, was: self.centre, moving: false };
+        }
+    }
+
+    fn mouse_move(&mut self, at: (i32, i32)) {
+        let pos = self.local(at);
+        match self.press {
+            Press::Resize { edge, anchor, offset, size: (w, h) } => {
+                let (dx, dy) = (edge.0 as f32, edge.1 as f32);
+                let d = (at.0 as f32 / self.scale - offset.0 - anchor.0, at.1 as f32 / self.scale - offset.1 - anchor.1);
+                let v = (dx * w, dy * h);
+                let k = ((d.0 - 2.0 * BEZEL * dx) * v.0 + (d.1 - 2.0 * BEZEL * dy) * v.1) / (v.0 * v.0 + v.1 * v.1);
+                let limit = self.limit(w, h);
+                let long = (w.max(h) * k).clamp(MIN_LONG.min(limit), limit);
+                let k = long / w.max(h);
+                let centre = (anchor.0 + dx * (w * k / 2.0 + BEZEL), anchor.1 + dy * (h * k / 2.0 + BEZEL));
+                self.resize(long, Some((centre.0 * self.scale, centre.1 * self.scale)));
+                self.shape = Shape::Edge(edge);
+            }
+            Press::Drag { from, was, moving } => {
+                let (dx, dy) = (at.0 - from.0, at.1 - from.1);
+                if !self.full && (moving || dx.abs() + dy.abs() > 5) {
+                    self.press = Press::Drag { from, was, moving: true };
+                    self.centre = (was.0 + dx as f32, was.1 + dy as f32);
+                    self.sync();
+                    self.look_around();
+                }
+            }
+            Press::Touch => {
+                self.point(pos);
+                // A quick swipe may end beside the phone, so it has to stay there for a moment.
+                let away = !self.full && !self.body_rect().grown(20.0).contains(pos);
+                self.outside = if away { self.outside.or(Some(Instant::now())) } else { None };
+            }
+            Press::Grab => {
+                if let Some(ghost) = &self.ghost {
+                    ghost.follow(at);
+                }
+            }
+            Press::Pick => {
+                let r = self.screen_rect();
+                if let Some(pick) = &mut self.pick {
+                    pick.to = (((pos.0 - r.x) / r.w).clamp(0.0, 1.0), ((pos.1 - r.y) / r.h).clamp(0.0, 1.0));
+                }
+                self.dirty = true;
+            }
+            Press::Side(_) => {}
+            Press::Act(_) | Press::None => self.hover_at(pos),
+        }
+        self.set_cursor();
+    }
+
+    fn hover_at(&mut self, pos: (f32, f32)) {
+        if self.touches(pos) {
+            self.point(pos);
+        }
+        let screen = self.screen_rect();
+        if let Some(search) = &mut self.search
+            && search.point(screen, pos)
+        {
+            self.dirty = true;
+        }
+        let side = if self.question.is_none() && self.search.is_none() { self.side_at(pos) } else { None };
+        let hover = if side.is_some() { None } else { self.button_at(pos) };
+        if (side, hover) != (self.side_hover, self.hover) {
+            (self.side_hover, self.hover) = (side, hover);
+            self.tip = None;
+            self.dirty = true;
+        }
+        let open = self.search.is_none() || self.question.is_some();
+        let link = if open && side.is_none() && hover.is_none() { self.link_at(pos) } else { None };
+        if link != self.link_hover {
+            (self.link_hover, self.dirty) = (link, true);
+        }
+        self.shape = if side.is_some() {
+            Shape::Hand
+        } else if hover.is_some() {
+            Shape::Arrow
+        } else if let Some(edge) = self.edge_at(pos).filter(|_| self.question.is_none()) {
+            Shape::Edge(edge)
+        } else if link.is_some() {
+            Shape::Hand
+        } else if self.pick.is_some() && self.question.is_none() && screen.contains(pos) {
+            Shape::Cross
+        } else {
+            Shape::Arrow
+        };
+    }
+
+    fn left_up(&mut self, at: (i32, i32)) {
+        let pos = self.local(at);
+        let press = std::mem::replace(&mut self.press, Press::None);
+        match press {
+            Press::Side(_) => self.side_release(),
+            Press::Pick => {
+                let area = self.pick.as_ref().and_then(Pick::area);
+                let screen = self.screen_rect();
+                match area.filter(|a| a.w * screen.w >= 8.0 && a.h * screen.h >= 8.0) {
+                    Some(area) => self.read_words(area),
+                    None => self.pick = self.pick.take().map(|_| Pick::default()),
+                }
+            }
+            Press::Resize { .. } => {
+                self.sync();
+                self.look_around();
+                self.config.set("scale", (self.long as f64 * 10.0).round() / 10.0);
+            }
+            Press::Touch => {
+                self.point(pos);
+                let tapped = self.input.start().is_some_and(|(_, still)| still);
+                self.input.release();
+                self.outside = None;
+                if let Some(paste) = self.paste.as_mut().filter(|paste| tapped && paste.step == Step::Asked) {
+                    // The cursor is in the field in a moment.
+                    (paste.step, paste.at) = (Step::Ready, Instant::now() + Duration::from_millis(700));
+                }
+            }
+            Press::Grab => {
+                self.ghost = None;
+                if self.grab.is_some() {
+                    let here = self.body_rect().contains(pos);
+                    self.grab = Some(Some(if here { Released::Here } else if on_desktop(at) { Released::Desktop } else { Released::Elsewhere }));
+                    if here {
+                        self.toast = None;
+                    } else {
+                        self.say_until_files();
+                    }
+                }
+            }
+            Press::Act(act) => {
+                let toast = self.toast.as_ref()
+                    .is_some_and(|t| t.act == Some(act) && self.toast_rect(&self.kit, &t.text).contains(pos));
+                let found = self.search.as_ref().and_then(|s| s.at(self.screen_rect(), pos));
+                if [self.button_at(pos), self.link_at(pos), found].contains(&Some(act)) || toast {
+                    self.act(act);
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+        self.hover_at(self.local(at));
+    }
+
+    fn right_down(&mut self, at: (i32, i32)) {
+        self.input.release();
+        self.side_release();
+        self.press = Press::None;
+        self.end_pick();
+        if self.question.is_none() {
+            self.search = None;
+            self.open_menu(at, false);
+        }
+    }
+
+    fn wheel(&mut self, at: (i32, i32), turn: i32) {
+        let pos = self.local(at);
+        let screen = self.screen_rect();
+        if let Some(search) = &mut self.search {
+            search.wheel(screen, turn as f32 / 120.0);
+            self.want_icons();
+            self.dirty = true;
+        } else if held().ctrl && self.touches(pos) {
+            let place = (((pos.0 - screen.x) / screen.w) as f64, ((pos.1 - screen.y) / screen.h) as f64);
+            self.input.pinch(place, screen.h >= screen.w, turn as f64 / 120.0);
+        } else if held().ctrl && !self.full {
+            self.zoom(Some(1.05f32.powf(turn as f32 / 120.0)));
+        } else if self.touches(pos) && Instant::now() >= self.swipe_until {
+            // One notch is one swipe; notches that come during a swipe are dropped. Touchpads send small pieces.
+            self.turn = if self.turn * turn < 0 { turn } else { self.turn + turn };
+            if self.turn.abs() >= 120 {
+                let place = (((pos.0 - screen.x) / screen.w) as f64, ((pos.1 - screen.y) / screen.h) as f64);
+                self.input.swipe(place, self.turn < 0);
+                self.turn = 0;
+                self.swipe_until = Instant::now() + Duration::from_millis(350);
+            }
+        }
+    }
+
+    fn set_cursor(&self) {
+        let name = match self.shape {
+            Shape::Arrow => IDC_ARROW,
+            Shape::Hand => IDC_HAND,
+            Shape::Cross => IDC_CROSS,
+            Shape::Edge((_, 0)) => IDC_SIZEWE,
+            Shape::Edge((0, _)) => IDC_SIZENS,
+            Shape::Edge((x, y)) if x == y => IDC_SIZENWSE,
+            Shape::Edge(_) => IDC_SIZENESW,
+            Shape::Hidden => {
+                unsafe { SetCursor(None) };
+                return;
+            }
+        };
+        unsafe { SetCursor(LoadCursorW(None, name).ok()) };
+    }
+
+    // ---------------------------------------------------------------------------------------------- keyboard
+
+    /// A key of the main window. False: Windows may have it.
+    fn key_down(&mut self, key: u16, scan: u16, repeat: bool) -> bool {
+        let held = held();
+        if self.question.is_some() {
+            if key == 0x1B {
+                self.act(Act::No);
+            }
+            return true;
+        }
+        if self.search.is_some() {
+            let own = shortcuts::combo(key, held).and_then(|k| shortcuts::action(&self.config, &k)) == Some("apps");
+            let screen = self.screen_rect();
+            let act = match &mut self.search {
+                Some(_) if own => (!repeat).then_some(Act::Search),
+                Some(search) => search.key(&self.shelf, screen, key, held, self.main),
+                None => None,
+            };
+            if let Some(act) = act {
+                self.act(act);
+            }
+            self.want_icons();
+            self.dirty = true;
+            return true;
+        }
+        if self.pick.is_some() {
+            let own = shortcuts::combo(key, held).and_then(|k| shortcuts::action(&self.config, &k)) == Some("words");
+            match key {
+                0x1B => self.end_pick(),
+                _ if (own || key == 0x0D) && !repeat => self.read_words(rect(0.0, 0.0, 1.0, 1.0)),
+                _ => {}
+            }
+            return true;
+        }
+        if key == 0x1B && self.state == State::Pairing {
+            self.act(Act::PairClose);
+        } else if self.shortcut(key, held, repeat) {
+        } else if key == 0x1B && self.full {
+            self.act(Act::Full);
+        } else if key == 0x4D && !(held.ctrl || held.alt || self.controls()) {
+            self.act(Act::Mute);
+        } else {
+            return self.controls() && self.type_key(key, scan, held, true, repeat);
+        }
+        true
+    }
+
+    /// Passes a key on to the phone. Ctrl becomes Cmd, so Ctrl+C and Ctrl+V work as usual.
+    fn type_key(&mut self, key: u16, scan: u16, held: Held, down: bool, repeat: bool) -> bool {
+        let Some(usage) = shortcuts::usage(scan) else { return false };
+        // The phone repeats held keys by itself.
+        if repeat || usage == shortcuts::SPACE && held.win {
+            return true;
+        }
+        let mut modifiers = 0;
+        if held.ctrl {
+            modifiers |= if usage == shortcuts::SPACE { input::CTRL } else { input::CMD };
+        }
+        if held.alt {
+            modifiers |= input::ALT;
+        }
+        if if held.ctrl || held.alt { held.shift } else { capital(key, scan).unwrap_or(held.shift) } {
+            modifiers |= input::SHIFT;
+        }
+        if down {
+            if modifiers == input::CTRL && usage == shortcuts::SPACE {
+                self.check_layout(true);
+                return true;
+            }
+            self.check_layout(false);
+        }
+        self.input.key(usage, down, modifiers);
+        true
+    }
+
+    /// Does what a combination stands for. False lets the key go on to the phone.
+    fn shortcut(&mut self, key: u16, held: Held, repeat: bool) -> bool {
+        let Some(keys) = shortcuts::combo(key, held) else { return false };
+        let Some(name) = shortcuts::action(&self.config, &keys) else { return false };
+        let (controls, session) = (self.controls(), self.session.is_some());
+        let act = match name {
+            "copy" | "paste" | "push" | "layout" | "dim" | "switcher" | "control" | "notices" | "back" | "keyboard"
+            | "words" | "turn" if !controls => return false,
+            "record" if !controls && self.recording.is_none() => return false,
+            "home" if keys == "Esc" && !controls => return false,
+            "home" | "lock" | "siri" | "volume-up" | "volume-down" | "mute" | "shot" | "unlock" if !session => return false,
+            // Typed on the phone as Cmd+C.
+            "copy" if keys == "Ctrl+C" => return false,
+            "zoom-in" => Act::ZoomIn,
+            "zoom-out" => Act::ZoomOut,
+            "zoom" => Act::ZoomUsual,
+            _ if repeat => return true,
+            "layout" => Act::Layout,
+            "shot" => Act::Shot,
+            "record" => Act::Record,
+            "words" => Act::Words,
+            "turn" => Act::Turn,
+            "switcher" => Act::Switcher,
+            "control" => Act::ControlCentre,
+            "notices" => Act::Notices,
+            "back" => Act::Back,
+            "unlock" => Act::Unlock,
+            "keyboard" => Act::Keyboard,
+            "sound" => Act::Mute,
+            "dim" => Act::Dim,
+            "full" => Act::Full,
+            "quit" => Act::Close,
+            "apps" => Act::Search,
+            "copy" => {
+                self.input.stroke(0x06, input::CMD);
+                return true;
+            }
+            "paste" | "push" => {
+                self.push_board(name == "paste");
+                return true;
+            }
+            "lock" => Act::Press(Button::Lock),
+            "siri" => Act::Press(Button::Siri),
+            "volume-up" => Act::Press(Button::VolumeUp),
+            "volume-down" => Act::Press(Button::VolumeDown),
+            "mute" => Act::Press(Button::Mute),
+            _ => Act::Press(Button::Home),
+        };
+        self.act(act);
+        true
+    }
+
+    // ----------------------------------------------------------------------------------------------- actions
+
+    pub fn act(&mut self, act: Act) {
+        self.dirty = true;
+        match act {
+            Act::Close => self.quit = self.record_guard(act),
+            Act::Minimize => {
+                let _ = unsafe { ShowWindow(self.main, SW_MINIMIZE) };
+            }
+            Act::Full => {
+                self.full = !self.full;
+                self.shape = Shape::Arrow;
+                self.bar_until = Instant::now() + Duration::from_millis(1500);
+                self.sync();
+            }
+            Act::Pin => {
+                self.config.set("on_top", !self.config.flag("on_top"));
+                self.apply_on_top();
+            }
+            Act::More => {
+                if let Some((r, ..)) = self.buttons().into_iter().find(|(_, act, _)| *act == Act::More) {
+                    let at = (self.window.left + self.px(r.right() + 6.0), self.window.top + self.px(r.bottom() + 4.0));
+                    self.open_menu(at, true);
+                }
+            }
+            Act::ZoomIn => self.zoom(Some(1.1)),
+            Act::ZoomOut => self.zoom(Some(1.0 / 1.1)),
+            Act::ZoomUsual => self.zoom(None),
+            Act::Frame => self.config.set("frame", !self.config.flag("frame")),
+            Act::Sides => {
+                self.side_release();
+                self.config.set("sides", !self.config.flag("sides"));
+            }
+            Act::Language(value) => {
+                self.config.set("language", value);
+                lang::choose(value);
+            }
+            Act::Connect => self.start(),
+            Act::Reconnect => {
+                self.end_session();
+                self.start();
+            }
+            Act::Disconnect => {
+                if self.record_guard(act) {
+                    self.retry = None;
+                    self.end_session();
+                    self.go(State::Waiting);
+                    self.drop_picture();
+                }
+            }
+            Act::Pair => self.show_pair(),
+            Act::PairAgain => self.start_pairing(),
+            Act::PairClose => {
+                self.pair_number += 1;
+                self.go(State::Waiting);
+                self.pairing = None;
+            }
+            Act::ResetPair => self.reset_pair(),
+            Act::Press(button) => self.send(Command::Button(button, Way::Click)),
+            Act::Dim => self.job(self.undim().unwrap_or(Job::Dim)),
+            Act::Layout => self.check_layout(true),
+            Act::Switcher => self.input.switcher(),
+            Act::ControlCentre => self.input.pull_down(true),
+            Act::Notices => self.input.pull_down(false),
+            Act::Back => self.input.back(),
+            Act::Unlock => self.input.unlock(self.state == State::Locked),
+            Act::Keyboard => self.send(Command::Button(Button::Keyboard, Way::Click)),
+            Act::Words => self.start_pick(),
+            Act::Turn => {
+                if let Some(player) = &self.player {
+                    player.turn();
+                }
+                if let Some(mut picture) = self.picture.clone().filter(|_| self.controls()) {
+                    picture.turn(90);
+                    self.show(picture);
+                }
+            }
+            Act::Search => self.toggle_search(),
+            Act::Launch(place) => {
+                let id = self.shelf.apps.as_ref().and_then(|apps| apps.get(place)).map(|app| app.id.clone());
+                if let (Some(id), Some(session)) = (id, &self.session) {
+                    session.ask(Ask::Open(id));
+                }
+                self.search = None;
+            }
+            Act::Mute => {
+                let muted = !self.config.flag("muted");
+                self.config.set("muted", muted);
+                if let Some(sound) = &self.sound {
+                    sound.set_muted(muted);
+                }
+            }
+            Act::Shot => self.screenshot(),
+            Act::Record => self.record(),
+            Act::Pause => self.pause(),
+            Act::Folder => {
+                let folder = records_folder();
+                let _ = std::fs::create_dir_all(&folder);
+                let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+            }
+            Act::Yes => {
+                if let Some(question) = self.question.take() {
+                    if question.title == LOSE_RECORD {
+                        self.drop_record = true;
+                    } else {
+                        self.confirmed = Some(question.then);
+                    }
+                    self.act(question.then);
+                    // A second question may still need the first answer.
+                    if self.question.is_none() {
+                        (self.drop_record, self.confirmed) = (false, None);
+                    }
+                }
+            }
+            Act::No => (self.question, self.drop_record, self.confirmed) = (None, false, None),
+        }
+    }
+
+    fn apply_on_top(&self) {
+        let after = if self.config.flag("on_top") { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = unsafe { SetWindowPos(self.main, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    }
+
+    fn resize(&mut self, long: f32, centre: Option<(f32, f32)>) {
+        if self.morph.is_some() {
+            return;
+        }
+        let limit = self.limit(self.to.0, self.to.1);
+        self.long = long.min(limit).max(MIN_LONG.min(limit));
+        self.centre = centre.unwrap_or(self.centre);
+        self.settle();
+        self.sync();
+    }
+
+    fn zoom(&mut self, factor: Option<f32>) {
+        if self.full {
+            return;
+        }
+        let (w, h) = self.size();
+        self.resize(factor.map_or(self.usual_long(), |f| w.max(h) * f), None);
+        self.config.set("scale", (self.long as f64 * 10.0).round() / 10.0);
+    }
+
+    fn ask(&mut self, title: &'static str, text: &'static str, yes: &'static str, then: Act) {
+        self.search = None;
+        self.end_pick();
+        self.question = Some(Question { title, text, yes, then });
+        unsafe {
+            if IsIconic(self.main).as_bool() {
+                let _ = ShowWindow(self.main, SW_RESTORE);
+            }
+            to_front(self.main);
+        }
+    }
+
+    /// False when a recording would be lost; then the user is asked first.
+    fn record_guard(&mut self, then: Act) -> bool {
+        // What this computer records is saved in any case.
+        if self.recorder.is_some() || self.saving && !self.finishing.is_empty() {
+            return true;
+        }
+        if self.saving {
+            self.say("Дождитесь сохранения MP4");
+            return false;
+        }
+        if self.recording.is_some() && !self.drop_record {
+            self.ask(LOSE_RECORD, "Завершить сеанс без сохранения записи?", "Завершить", then);
+            return false;
+        }
+        true
+    }
+
+    fn reset_pair(&mut self) {
+        if !self.record_guard(Act::ResetPair) {
+            return;
+        }
+        if self.confirmed != Some(Act::ResetPair) {
+            self.ask("Сбросить пару?", "Ключи и имя iPhone удалятся с компьютера, понадобится новая пара. Запись на iPhone удалите сами: Настройки → Разработчик → Paired Computers.",
+                "Сбросить", Act::ResetPair);
+            return;
+        }
+        self.retry = None;
+        self.end_session();
+        (self.pairing, self.pair_number) = (None, self.pair_number + 1);
+        let done = crate::paths::forget_pair();
+        self.config.set("phone", "");
+        self.go(State::Waiting);
+        self.drop_picture();
+        self.say(if done { "Пара сброшена" } else { "Не удалось удалить файл пары" });
+    }
+
+    fn screenshot(&mut self) {
+        let Some(picture) = self.picture.as_ref().filter(|_| self.state == State::Video) else { return };
+        let Some(pixels) = self.kit.screenshot(picture) else { return };
+        let post = self.post.clone();
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            post.send(News::Shot(pixels.prepare().ok()));
+        });
+    }
+
+    /// The picture stands still, and the mouse chooses the words to copy.
+    fn start_pick(&mut self) {
+        if self.question.is_some() || !self.controls() {
+            return;
+        }
+        self.input.up();
+        (self.search, self.pick) = (None, Some(Pick::default()));
+        self.say_long("Обведите текст мышью. Enter — весь экран");
+        to_front(self.main);
+    }
+
+    fn end_pick(&mut self) {
+        if self.pick.take().is_some() {
+            if self.press == Press::Pick {
+                self.press = Press::None;
+            }
+            (self.toast, self.dirty) = (None, true);
+            // What has come meanwhile.
+            self.on_picture();
+        }
+    }
+
+    /// Copies the words in this part of the screen, in shares of it.
+    fn read_words(&mut self, area: Rect) {
+        let screen = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture));
+        self.end_pick();
+        let Some(screen) = screen else { return };
+        self.say_long("Читаю текст…");
+        let (post, number) = (self.post.clone(), self.number);
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let words = match reader::text(&reader::part(&screen, area)) {
+                Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
+                Ok(Some(_)) => Err("Текст не найден"),
+                Ok(None) => Err("В Windows не установлено распознавание текста"),
+                Err(error) => {
+                    log!("words", "cannot read the screen: {:08x}", error.code().0);
+                    Err("Не удалось прочитать изображение")
+                }
+            };
+            post.send(News::Words(number, words));
+        });
+    }
+
+    fn toggle_search(&mut self) {
+        self.end_pick();
+        if self.search.take().is_some() {
+            return;
+        }
+        if !self.controls() {
+            self.say("Сначала подключите iPhone");
+            return;
+        }
+        self.input.up();
+        self.search = Some(Search::new(&self.shelf));
+        // A new app may have been installed meanwhile.
+        self.ask_apps();
+        self.want_icons();
+        to_front(self.main);
+    }
+
+    // -------------------------------------------------------------------------------------- menu and tips
+
+    fn open_menu(&mut self, at: (i32, i32), right: bool) {
+        self.tip = None;
+        let key = |name: &str| shortcuts::first(&self.config, name);
+        let on = |name: &str| self.config.flag(name);
+        let mut m = Vec::new();
+        let live = self.session.as_ref().is_some_and(Session::live);
+        if self.session.is_some() {
+            if self.controls() {
+                m.push(Item::new("Поиск приложений", Act::Search).keys(key("apps")));
+                m.push(Item::new("Домой", Act::Press(Button::Home)).keys(key("home")));
+                m.push(Item::new("Рамка", Act::Frame).checked(on("frame")));
+                m.push(Item::new("Боковые кнопки", Act::Sides).checked(on("sides")).enabled(on("frame")));
+                m.push(Item::line());
+                let text = if self.recording.is_some() { "Остановить и сохранить запись" } else { "Записать экран" };
+                m.push(Item::new(text, Act::Record).enabled(!self.saving).keys(key("record")));
+                m.push(Item::new("Скопировать текст", Act::Words).keys(key("words")));
+            }
+            m.push(Item::line());
+        } else if self.retry.is_none() {
+            m.push(Item::new("Подключить iPhone по Wi-Fi", Act::Connect).enabled(!self.start_next));
+        }
+        if !live {
+            m.push(Item::new("Создать пару с iPhone…", Act::Pair));
+        }
+        m.push(Item::new("Сбросить пару…", Act::ResetPair).enabled(!crate::paths::pair_files().is_empty()));
+        m.push(Item::new("Увеличить", Act::ZoomIn).enabled(!self.full).keys(key("zoom-in")));
+        m.push(Item::new("Уменьшить", Act::ZoomOut).enabled(!self.full).keys(key("zoom-out")));
+        m.push(Item::new("Обычный размер", Act::ZoomUsual).enabled(!self.full).keys(key("zoom")));
+        let text = if self.full { "Выйти из полного экрана" } else { "Во весь экран" };
+        m.push(Item::new(text, Act::Full).keys(key("full")));
+        m.push(Item::new("Поверх всех окон", Act::Pin).checked(on("on_top")));
+        // The one in use is marked, also when it was taken from Windows.
+        m.push(Item::more("Язык", [("ru", "Русский"), ("en", "English")].map(|(value, name)| {
+            Item::new(name, Act::Language(value)).checked(lang::current() == value)
+        }).into()));
+        m.push(Item::line());
+        if self.state == State::Video {
+            m.push(Item::note(format!("HEVC  ·  {} × {}", self.source.0, self.source.1)));
+        }
+        m.push(Item::new("Папка с записями", Act::Folder));
+        if self.session.is_some() || self.retry.is_some() {
+            m.push(Item::new("Отключить iPhone", Act::Disconnect));
+        }
+        m.push(Item::line());
+        m.push(Item::new("Выйти", Act::Close).keys(key("quit")));
+        let area = monitor_of((at.0 as f32, at.1 as f32), true).unwrap_or_default().1;
+        self.menu = Menu::open(&self.kit, self.main, self.scale, area, at, right, m).ok();
+        self.menu_pressed = false;
+        if let Some(menu) = &self.menu {
+            unsafe { SetCapture(menu.capture()) };
+            self.shape = Shape::Arrow;
+            self.set_cursor();
+        }
+    }
+
+    fn close_menu(&mut self, act: Option<Act>) {
+        if let Some(menu) = self.menu.take() {
+            let _ = unsafe { ReleaseCapture() };
+            if motion::allowed() {
+                menu.leave();
+                self.show.menus.push((menu, Instant::now()));
+            }
+        }
+        if let Some(act) = act {
+            self.act(act);
+        }
+    }
+
+    fn menu_mouse(&mut self, message: u32, at: (i32, i32)) {
+        let Some(menu) = &mut self.menu else { return };
+        match message {
+            WM_MOUSEMOVE => menu.hover(&self.kit, at),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
+                self.menu_pressed = true;
+                // Beside the menu.
+                if menu.click(at) == (true, None) {
+                    self.close_menu(None);
+                }
+            }
+            WM_LBUTTONUP if self.menu_pressed => {
+                if let (true, act) = menu.click(at) {
+                    self.close_menu(act);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The explanation for what is under the mouse.
+    fn tip_text(&self) -> Option<String> {
+        let (text, key) = match (self.side_hover, self.hover) {
+            (Some(Button::Mute), _) => ("Беззвучный режим iPhone", ""),
+            (Some(Button::VolumeUp), _) => ("Громче", ""),
+            (Some(Button::VolumeDown), _) => ("Тише", ""),
+            (Some(_), _) => ("Блокировка · удерживайте для Siri", ""),
+            (_, Some(Act::Mute)) => (if self.config.flag("muted") { "Включить звук" } else { "Выключить звук" }, "sound"),
+            (_, Some(Act::Shot)) => ("Снимок в буфер обмена", "shot"),
+            (_, Some(Act::Search)) => ("Поиск приложений", "apps"),
+            (_, Some(Act::Pin)) => ("Поверх всех окон", ""),
+            (_, Some(Act::More)) => ("Настройки", ""),
+            (_, Some(Act::Record)) => ("Остановить и сохранить запись", ""),
+            (_, Some(Act::Pause)) => (if self.paused.is_some() { "Продолжить запись" } else { "Приостановить запись" }, ""),
+            (_, Some(Act::Minimize)) => ("Свернуть", ""),
+            (_, Some(Act::Full)) => (if self.full { "Выйти из полного экрана" } else { "Во весь экран" }, "full"),
+            (_, Some(Act::Close)) => ("Закрыть", ""),
+            _ => return None,
+        };
+        let keys = if key.is_empty() { String::new() } else { shortcuts::first(&self.config, key) };
+        Some(if keys.is_empty() { tr(text).into() } else { format!("{} ({keys})", tr(text)) })
+    }
+
+    // ------------------------------------------------------------------------------------------------- clock
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.lost {
+            self.recover();
+        }
+        self.show.menus.retain(|(_, since)| since.elapsed().as_secs_f32() < surface::LEAVE);
+        self.ending.retain(|session| !session.finished());
+        self.finishing.retain(|film| !film.is_finished());
+        if self.start_next && self.ending.is_empty() {
+            self.start_next = false;
+            self.open_session();
+        }
+        if self.paired_at.is_some_and(|t| now >= t) {
+            self.start();
+        }
+        if let Some(retry) = self.retry.as_mut().filter(|retry| retry.at.is_some_and(|t| now >= t)) {
+            retry.at = None;
+            self.begin();
+        }
+        if self.board_at.is_some_and(|t| now >= t) {
+            self.look_at_board();
+        }
+        self.go_on_pasting();
+        if self.hold.as_ref().is_some_and(|hold| hold.look.is_some_and(|t| now >= t)) {
+            self.read_its_menu();
+        }
+        // The phone lifts a photo after half a second.
+        if self.press == Press::Touch && self.before.is_none() && self.input.start().is_some_and(|(_, still)| still)
+            && now.duration_since(self.touched).as_millis() > 220
+        {
+            self.before = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture));
+        }
+        if self.press == Press::Touch && self.outside.is_some_and(|t| now.duration_since(t).as_millis() > 280) {
+            self.start_grab();
+        }
+        self.input.rest();
+        if self.player.as_ref().is_some_and(Player::broken) {
+            self.fail(NO_FRAMES);
+        }
+        if self.state == State::Connecting && self.retry.is_none()
+            && now.duration_since(self.connecting_since) > Duration::from_secs(20)
+        {
+            self.connecting_since = now;
+            self.say("Разблокируйте iPhone и проверьте Wi-Fi");
+        }
+        let clock = self.recording.map(|t| {
+            let s = self.paused.unwrap_or(now).saturating_duration_since(t).as_secs();
+            if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+        });
+        if clock != self.clock {
+            self.clock = clock;
+            self.dirty = true;
+        }
+        if self.active && self.controls() && self.search.is_none() {
+            self.check_layout(false);
+        }
+        if self.toast.as_ref().is_some_and(|t| now >= t.until) {
+            self.toast = None;
+            self.dirty = true;
+        }
+        self.watch_cursor(cursor(), now);
+        self.flush();
+    }
+
+    /// Shows and hides the island and the explanations.
+    fn watch_cursor(&mut self, at: (i32, i32), now: Instant) {
+        if at != self.cursor.0 {
+            self.cursor = (at, now);
+        }
+        let still = now.duration_since(self.cursor.1);
+        let under = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT) };
+        let mine = under == self.main;
+        let pos = self.local(at);
+        let on_bar = self.bar_rect().contains(pos);
+        let mut show = if self.full && self.controls() {
+            // Keeps the island off the upper edge of the phone.
+            pos.1 < 3.0 || self.bar_goal > 0.0 && on_bar
+        } else if self.full {
+            mine && still.as_secs_f32() < 2.5 || on_bar
+        } else {
+            self.body_rect().united(&self.bar_rect()).contains(pos) && (mine || self.bar_goal > 0.0)
+        };
+        let busy = !matches!(self.press, Press::None | Press::Touch) || self.menu.is_some() || self.search.is_some();
+        show |= now < self.bar_until || busy || self.question.is_some()
+            || matches!(self.state, State::Waiting | State::Failed | State::Pairing);
+        if self.full && self.press == Press::None && mine {
+            let shape = if show || self.controls() { Shape::Arrow } else { Shape::Hidden };
+            if shape != self.shape && (shape == Shape::Hidden || self.shape == Shape::Hidden) {
+                self.shape = shape;
+                self.set_cursor();
+            }
+        }
+        let goal = show as u8 as f32;
+        if goal != self.bar_goal {
+            self.bar_from = self.bar();
+            (self.bar_goal, self.bar_since) = (goal, motion::now());
+            self.dirty = true;
+        }
+        if !mine && self.press == Press::None && (self.hover.is_some() || self.side_hover.is_some() || self.link_hover.is_some()) {
+            (self.hover, self.side_hover, self.link_hover) = (None, None, None);
+            self.dirty = true;
+        }
+        let text = if self.press == Press::None && self.menu.is_none() { self.tip_text() } else { None };
+        if self.tip.as_ref().is_some_and(|(_, shown)| Some(shown) != text.as_ref()) {
+            self.tip = None;
+        }
+        if let Some(text) = text
+            && self.tip.is_none()
+            && still.as_millis() > 450
+            && self.tip_shown_at != Some(at)
+        {
+            self.tip_shown_at = Some(at);
+            let area = monitor_of((at.0 as f32, at.1 as f32), true).unwrap_or_default().1;
+            self.tip = Tip::show(&self.kit, self.main, self.scale, area, at, &text).ok().map(|tip| (tip, text));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------- messages
+
+    fn message(&mut self, hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        const DONE: Option<LRESULT> = Some(LRESULT(0));
+        let result = match message {
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                let _ = unsafe { ValidateRect(Some(hwnd), None) };
+                DONE
+            }
+            WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT => {
+                self.set_cursor();
+                Some(LRESULT(1))
+            }
+            WM_SETTINGCHANGE | WM_DISPLAYCHANGE if hwnd == self.main => {
+                motion::allow(surface::lively());
+                self.look_around();
+                None
+            }
+            WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_CLOSE | WM_KEYUP | WM_SYSKEYUP
+            | WM_SYSCHAR => self.user_message(hwnd, message, w, l),
+            WM_CAPTURECHANGED => {
+                if self.menu.as_ref().is_some_and(|m| m.owns(hwnd)) {
+                    self.close_menu(None);
+                } else if hwnd == self.main && self.press == Press::Grab {
+                    self.ghost = None;
+                } else if hwnd == self.main && matches!(self.press, Press::Touch | Press::Side(_)) {
+                    self.input.release();
+                    self.side_release();
+                    self.press = Press::None;
+                }
+                DONE
+            }
+            WM_DPICHANGED if hwnd == self.main => {
+                self.look_around();
+                self.settle();
+                self.sync();
+                DONE
+            }
+            _ if hwnd != self.main => None,
+            NEWS => {
+                self.read_news();
+                DONE
+            }
+            WM_TIMER => {
+                if w.0 == TICK { self.tick() } else { self.dirty |= self.spinning() }
+                DONE
+            }
+            WM_ACTIVATE => {
+                self.active = w.0 & 0xFFFF != 0;
+                self.dirty = true;
+                if self.active {
+                    self.board_at.get_or_insert_with(Instant::now);
+                } else {
+                    self.input.up();
+                    self.side_release();
+                    self.close_menu(None);
+                    if matches!(self.press, Press::Touch | Press::Side(_) | Press::Pick) {
+                        self.press = Press::None;
+                    }
+                }
+                None
+            }
+            WM_CLIPBOARDUPDATE => {
+                // Some programs fill it in several steps.
+                self.board_at = Some(Instant::now() + Duration::from_millis(150));
+                DONE
+            }
+            WM_SIZE => {
+                self.dirty = true;
+                None
+            }
+            WM_ENDSESSION if w.0 != 0 => {
+                // Windows shuts down: leave the phone in order.
+                self.end_session();
+                self.wait_for_the_end(4, 4);
+                DONE
+            }
+            _ => None,
+        };
+        self.flush();
+        result
+    }
+
+    /// The mouse and the keyboard.
+    fn user_message(&mut self, hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        const DONE: Option<LRESULT> = Some(LRESULT(0));
+        // Where the mouse was then; the window may have moved since.
+        let place = unsafe { GetMessagePos() };
+        let at = (place as i16 as i32, (place >> 16) as i16 as i32);
+        let mouse = (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&message);
+        if self.menu.is_some() {
+            if mouse {
+                self.menu_mouse(message, at);
+                return DONE;
+            }
+            if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                if let Some(menu) = &mut self.menu
+                    && let (true, act) = menu.key(&self.kit, w.0 as u16)
+                {
+                    self.close_menu(act);
+                }
+                return DONE;
+            }
+        }
+        if message == WM_MOUSEWHEEL {
+            let turn = (w.0 >> 16) as i16 as i32;
+            let under = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT) };
+            if under == self.main {
+                self.wheel(at, turn);
+            }
+            return DONE;
+        }
+        if hwnd != self.main {
+            return None;
+        }
+        match message {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                (self.tip, self.dirty) = (None, true);
+                unsafe { SetCapture(self.main) };
+                self.left_down(at, message == WM_LBUTTONDBLCLK);
+                if self.press == Press::None && self.menu.is_none() {
+                    let _ = unsafe { ReleaseCapture() };
+                }
+            }
+            WM_LBUTTONUP => {
+                let _ = unsafe { ReleaseCapture() };
+                self.left_up(at);
+            }
+            WM_RBUTTONDOWN => {
+                (self.tip, self.dirty) = (None, true);
+                self.right_down(at);
+            }
+            WM_MBUTTONDOWN => {
+                let pos = self.local(at);
+                if self.touches(pos) {
+                    self.point(pos);
+                    self.fetch_clip();
+                }
+            }
+            WM_MOUSEMOVE => self.mouse_move(at),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let (key, bits) = (w.0 as u16, l.0 as u32);
+                // Alt+F4 and Alt+Space belong to Windows.
+                if key_is_down(0x12) && matches!(key, 0x73 | 0x20) {
+                    return None;
+                }
+                self.key_down(key, scan_of(bits), bits & 1 << 30 != 0);
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                if self.controls() {
+                    self.type_key(w.0 as u16, scan_of(l.0 as u32), held(), false, false);
+                }
+            }
+            WM_CHAR => {
+                if let Some(search) = &mut self.search {
+                    search.letter(&self.shelf, w.0 as u16);
+                    self.want_icons();
+                    self.dirty = true;
+                }
+            }
+            WM_SYSCHAR if w.0 == 0x20 => return None,
+            WM_CLOSE => self.act(Act::Close),
+            _ => {}
+        }
+        DONE
+    }
+}
+
+fn scan_of(bits: u32) -> u16 {
+    (bits >> 16 & 0xFF) as u16 | (bits >> 16 & 0x100) as u16
+}
+
+/// Whether a key gives a capital letter now, with Caps Lock and in the language of the keyboard. None: no letter.
+fn capital(key: u16, scan: u16) -> Option<bool> {
+    unsafe {
+        let mut keys = [0u8; 256];
+        GetKeyboardState(&mut keys).ok()?;
+        let mut text = [0u16; 8];
+        // 4: do not change the state of the keyboard.
+        let count = ToUnicodeEx(key as u32, scan as u32, &keys, &mut text, 4, Some(GetKeyboardLayout(0)));
+        let letter = char::from_u32(*text.first().filter(|_| count == 1)? as u32)?;
+        letter.is_alphabetic().then(|| letter.is_uppercase())
+    }
+}

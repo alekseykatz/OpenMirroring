@@ -1,0 +1,84 @@
+[package]
+name = "openmirroring"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "openmirroring"
+path = "src/lib.rs"
+
+[[bin]]
+name = "OpenMirroring"
+path = "src/main.rs"
+
+[dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "core_device", "display_stream", "remote_pairing", "rsd", "mobile_image_mounter", "cryptexd", "diagnostics_relay", "notification_proxy", "tunnel_tcp_stack", "tss", "tcp", "springboardservices", "dvt"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
+futures-core = "0.3"
+plist = "1.8"
+serde_json = "1"
+flate2 = "1"
+rand = "0.10"
+uuid = { version = "1", features = ["v4"] }
+windows-numerics = "0.3"
+windows-core = "0.62"
+
+[build-dependencies]
+flate2 = "1"
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_NetworkManagement_Dns",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# One exe without private paths inside, in PowerShell:
+# $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$HOME=~"; cargo build --release --bin OpenMirroring
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+strip = true
