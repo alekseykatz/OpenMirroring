@@ -158,9 +158,10 @@ cargo build --release
 
 ```mermaid
 flowchart LR
-    Phone["iPhone"] -->|"картинка и звук, Wi-Fi"| App["OpenMirroring.exe"]
-    App -->|"касания, клавиши, файлы, Wi-Fi"| Phone
+    Phone["&nbsp;&nbsp;iPhone&nbsp;&nbsp;<br>&nbsp;&nbsp;Режим разработчика&nbsp;&nbsp;"] <-->|"&nbsp;&nbsp;Wi-Fi&nbsp;&nbsp;"| App["&nbsp;&nbsp;OpenMirroring&nbsp;&nbsp;<br>&nbsp;&nbsp;Windows&nbsp;&nbsp;"]
 ```
+
+<p align="center">Без AirPlay · Без кабеля · Без приложения на телефоне · Без облака</p>
 
 | Файлы в `src` | За что отвечают |
 |---|---|

@@ -158,9 +158,10 @@ The result is `target\release\OpenMirroring.exe`.
 
 ```mermaid
 flowchart LR
-    Phone["iPhone"] -->|"picture and sound, Wi-Fi"| App["OpenMirroring.exe"]
-    App -->|"touches, keys, files, Wi-Fi"| Phone
+    Phone["&nbsp;&nbsp;iPhone&nbsp;&nbsp;<br>&nbsp;&nbsp;Developer Mode&nbsp;&nbsp;"] <-->|"&nbsp;&nbsp;Wi-Fi&nbsp;&nbsp;"| App["&nbsp;&nbsp;OpenMirroring&nbsp;&nbsp;<br>&nbsp;&nbsp;Windows&nbsp;&nbsp;"]
 ```
+
+<p align="center">No AirPlay · No cable · No app on the phone · No cloud</p>
 
 | Files in `src` | What they do |
 |---|---|
