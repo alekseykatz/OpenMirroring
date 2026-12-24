@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.2"></a>
+  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.2.1"></a>
 </p>
 
 <p align="center">
@@ -50,7 +50,7 @@
 - text and pictures are copied both ways by themselves
 - what a password manager marks as private stays on the pc
 - drop files onto the window to paste them on the iphone, up to 200 mb at once
-- drag a photo or a file out of the window onto the desktop or into an open folder
+- drag a photo or a file out of photos or files onto the desktop or into an open folder
 
 ### screenshots and recording
 

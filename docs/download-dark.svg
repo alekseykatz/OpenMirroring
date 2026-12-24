@@ -1,13 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="222" height="46" viewBox="0 0 222 46" role="img" aria-label="Download OpenMirroring 1.2">
+<svg xmlns="http://www.w3.org/2000/svg" width="236" height="46" viewBox="0 0 236 46" role="img" aria-label="Download OpenMirroring 1.2.1">
   <defs>
     <linearGradient id="blue" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1C1C1F"/><stop offset="1" stop-color="#111111"/></linearGradient>
     <linearGradient id="dark" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3A3A3F"/><stop offset="1" stop-color="#2B2B2E"/></linearGradient>
-    <clipPath id="shape"><rect width="222" height="46" rx="12"/></clipPath>
+    <clipPath id="shape"><rect width="236" height="46" rx="12"/></clipPath>
   </defs>
   <g clip-path="url(#shape)">
-    <rect width="222" height="46" fill="url(#dark)"/>
-    <rect x="152" width="70" height="46" fill="url(#blue)"/>
-    <rect width="222" height="1" fill="#FFF" fill-opacity=".22"/>
+    <rect width="236" height="46" fill="url(#dark)"/>
+    <rect x="152" width="84" height="46" fill="url(#blue)"/>
+    <rect width="236" height="1" fill="#FFF" fill-opacity=".22"/>
   </g>
   <g fill="none" stroke="#FFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
     <path d="M30 13v13M24.5 21l5.5 5.5L35.5 21"/>
@@ -15,7 +15,7 @@
   </g>
   <g fill="#FFF" font-family="'Segoe UI Variable','Segoe UI',-apple-system,BlinkMacSystemFont,'SF Pro Text',Roboto,'Noto Sans',Arial,sans-serif" font-weight="600">
     <text x="52" y="29" font-size="17" textLength="82">download</text>
-    <text x="187" y="29" font-size="17" text-anchor="middle">v1.2</text>
+    <text x="194" y="29" font-size="17" text-anchor="middle">v1.2.1</text>
   </g>
-  <rect x=".5" y=".5" width="221" height="45" rx="11.5" fill="none" stroke="#55555C"/>
+  <rect x=".5" y=".5" width="235" height="45" rx="11.5" fill="none" stroke="#55555C"/>
 </svg>

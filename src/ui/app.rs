@@ -372,8 +372,8 @@ pub struct App {
     finishing: Vec<std::thread::JoinHandle<()>>,
     retry: Option<Retry>,
     live_at: Instant,
-    /// The app on the screen of the phone, when it tells.
-    front: String,
+    /// The app on the screen of the phone, when it tells. Empty for the home screen.
+    front: Option<String>,
     paste: Option<Paste>,
     /// Where the files were dropped, in shares of the screen.
     dropped: Option<(f64, f64)>,
@@ -415,6 +415,8 @@ pub struct App {
     outside: Option<Instant>,
     /// When the finger was put down, and the screen before the phone has lifted a photo.
     touched: Instant,
+    /// Whether the phone was asked during this touch which app is open.
+    wondered: bool,
     before: Option<Pixels>,
     ghost: Option<Ghost>,
     /// Files are on their way; the inner value once the mouse was let go.
@@ -817,7 +819,7 @@ impl App {
             pair_number: 0, paired_at: None, picture: None, image: None, source: PORTRAIT, back: None, old: None,
             links: RefCell::default(), input: Input::default(), turn: 0,
             swipe_until: now, shared: 0, synced: false, board_at: None, recording: None, paused: None, saving: false, recorder: None,
-            record_number: 0, finishing: Vec::new(), retry: None, live_at: now, front: String::new(), paste: None,
+            record_number: 0, finishing: Vec::new(), retry: None, live_at: now, front: None, paste: None,
             dropped: None, hold: None, pick: None, clock: None,
             scale: surface::scale(main), centre, monitor, area, window: RECT::default(), long: config.number("scale") as f32,
             from: (1.0, 1.0), to: (1.0, 1.0), morph: None, starts: false, shown: [ROUND; 4], bent: [ROUND; 4], full: false, region: Vec::new(), bar_from: 1.0, bar_goal: 1.0,
@@ -827,7 +829,7 @@ impl App {
                 pick: Layer::new(), over: Layer::new(), buttons: Heat::new(), sides: Heat::new(), menus: Vec::new(),
             },
             press: Press::None, outside: None, grab: None, carry: None, over: false, giving: false,
-            touched: Instant::now(), before: None, ghost: None, shape: Shape::Arrow, cursor: (cursor(), now), toast: None, question: None, confirmed: None,
+            touched: Instant::now(), wondered: false, before: None, ghost: None, shape: Shape::Arrow, cursor: (cursor(), now), toast: None, question: None, confirmed: None,
             drop_record: false, born: now, active: false, dirty: true, fresh: false, placed: true, kept: None, shrinker: Shrinker::default(), roundabout: Cell::new(false), small: None, menu: None, menu_pressed: false, tip: None,
             tip_shown_at: None, search: None, shelf: Shelf::default(), quit: false,
             shown_at: now, covered: false, cover_at: now, glimpse: now, update_at: None, newer: None, folder: None,
@@ -1828,7 +1830,7 @@ impl App {
         self.search = None;
         self.end_pick();
         (self.hold, self.dropped) = (None, None);
-        self.front.clear();
+        self.front = None;
         if std::mem::take(&mut self.giving) || self.paste.take().is_some() {
             self.toast = None;
         }
@@ -1839,6 +1841,23 @@ impl App {
         (self.outside, self.grab, self.before, self.ghost, self.folder) = (None, None, None, None, None);
         if matches!(self.press, Press::Touch | Press::Grab | Press::Side(_)) {
             self.press = Press::None;
+        }
+    }
+
+    fn in_front(&self, kind: fn(&str) -> bool) -> bool {
+        self.front.as_deref().is_some_and(kind)
+    }
+
+    /// Only Photos and Files have something to take. Elsewhere a finger may leave the screen as well, and it is a swipe.
+    /// When the phone does not tell which app is open, it is tried.
+    fn has_files(&self) -> bool {
+        self.front.is_none() || self.in_front(front::is_photos) || self.in_front(front::is_files)
+    }
+
+    /// Photos may have been opened a moment ago. The answer is there before the finger leaves the screen.
+    fn wonder(&mut self) {
+        if !self.has_files() && !std::mem::replace(&mut self.wondered, true) && let Some(session) = &self.session {
+            session.look_in_front();
         }
     }
 
@@ -1855,7 +1874,7 @@ impl App {
         });
         // A file in a folder is only copied by its menu, even if the folder looks like a gallery. Not every phone tells
         // which app is open, but a file stands alone with its name, and the photos of a gallery touch each other.
-        let files = front::is_files(&self.front);
+        let files = self.in_front(front::is_files);
         let thing = start.zip(screen.as_ref()).and_then(|(start, screen)| tile::item(screen, start));
         let photo = tile.filter(|_| !files && thing.is_none());
         self.input.take_back();
@@ -2131,7 +2150,7 @@ impl App {
     fn field(&self) -> Option<(f64, f64)> {
         // Dropped right onto it.
         let dropped = self.dropped.filter(|(_, y)| (0.86..=0.97).contains(y));
-        dropped.or_else(|| (front::is_chat(&self.front) && self.source.1 > self.source.0).then_some((0.42, 0.935)))
+        dropped.or_else(|| (self.in_front(front::is_chat) && self.source.1 > self.source.0).then_some((0.42, 0.935)))
     }
 
     /// The next step on the way of the files into the app: Cmd+V, and a look whether the screen has changed. If not,
@@ -2833,7 +2852,7 @@ impl App {
             self.point(pos);
             self.input.press();
             self.press = Press::Touch;
-            (self.touched, self.before) = (Instant::now(), None);
+            (self.touched, self.before, self.wondered) = (Instant::now(), None, false);
         } else {
             self.press = Press::Drag { from: at, was: self.centre, moving: false };
         }
@@ -2867,6 +2886,9 @@ impl App {
                 self.point(pos);
                 // A quick swipe may end beside the phone, so it has to stay there for a moment.
                 let away = !self.full && !self.body_rect().grown(20.0).contains(pos);
+                if away {
+                    self.wonder();
+                }
                 self.outside = if away { self.outside.or(Some(Instant::now())) } else { None };
             }
             Press::Grab => {
@@ -3596,9 +3618,12 @@ impl App {
         if self.press == Press::Touch && self.before.is_none() && self.input.start().is_some_and(|(_, still)| still)
             && now.duration_since(self.touched).as_millis() > 220
         {
-            self.before = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture));
+            self.wonder();
+            if self.has_files() {
+                self.before = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture));
+            }
         }
-        if self.press == Press::Touch && self.outside.is_some_and(|t| now.duration_since(t).as_millis() > 280) {
+        if self.press == Press::Touch && self.has_files() && self.outside.is_some_and(|t| now.duration_since(t).as_millis() > 280) {
             self.start_grab();
         }
         self.input.rest();

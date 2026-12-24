@@ -32,8 +32,8 @@ pub enum Event {
     Clip(Clip),
     /// True when something should have gone there by itself.
     ClipFailed(bool),
-    /// The app that has come to the front.
-    Front(String),
+    /// The app that has come to the front, empty for the home screen. None: the phone does not tell it any more.
+    Front(Option<String>),
     /// A job and its result, None when it did not work.
     Tool(Job, Option<Outcome>),
     /// The apps of the phone, None when it did not tell them.
@@ -75,6 +75,8 @@ pub struct Session {
 #[derive(Default)]
 struct Shared {
     live: AtomicBool,
+    /// The window wants to know at once which app is open.
+    front: Arc<Notify>,
 }
 
 const RETRY: &str = "Разблокируйте iPhone, проверьте Wi-Fi и режим разработчика. Если пары ещё нет, нажмите «Создать пару».";
@@ -131,6 +133,11 @@ impl Session {
 
     pub fn ask(&self, ask: Ask) -> bool {
         self.live() && self.asks.try_send(ask).is_ok()
+    }
+
+    /// Asks which app is open. An answer comes only when it is another one than before.
+    pub fn look_in_front(&self) {
+        self.shared.front.notify_one();
     }
 
     /// Ends the session; the Ended event follows.
@@ -245,7 +252,7 @@ impl Work {
                 tasks.push(tokio::spawn(Apps::new(phone.clone()).run(asked, self.events.clone())));
                 tasks.push(tokio::spawn(keep_awake(phone.clone())));
                 tasks.push(tokio::spawn(sync_clipboard(clipboard, self.events.clone())));
-                tasks.push(tokio::spawn(front::follow(phone.clone(), self.events.clone())));
+                tasks.push(tokio::spawn(front::follow(phone.clone(), self.events.clone(), self.shared.front.clone())));
                 tasks.push(tokio::spawn(language::follow(phone.clone(), tell, doubt)));
                 tokio::select! {
                     _ = stopped.wait_for(|stop| *stop) => {}
