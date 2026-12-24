@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.2.1"></a>
+  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.3"></a>
 </p>
 
 <p align="center">
@@ -45,6 +45,12 @@
 - type on the iphone from your pc, the language follows windows
 - press f4, type a name and the app opens on the iphone
 
+### lock
+
+- passcode auto-entry: when the iphone locks, the app unlocks it. digits, latin letters and symbols work, and you can have it wait until you press a button or tap the screen
+- the iphone can lock together with windows, and with auto-entry it unlocks together with it too
+- a click on the black screen in the window wakes the iphone
+
 ### clipboard and files
 
 - text and pictures are copied both ways by themselves
@@ -57,6 +63,7 @@
 - screenshots go to the clipboard
 - recordings can be paused and are saved as mp4
 - drag over any text, even in a picture, and it is copied
+- scan a qr code right from the iphone's screen: open the link, copy the text or the wi-fi password
 
 ### look
 
@@ -85,6 +92,7 @@ the full list by version is in [releases](../../releases).
 | the iphone's screen and sound | go straight to your pc over wi-fi, no cloud |
 | screen recordings | on your pc, in videos → openmirroring |
 | settings, log and pairing keys | on your pc, in `%LOCALAPPDATA%\OpenMirroring` |
+| the passcode, if you turn on auto-entry | in the same folder, encrypted by windows for your account |
 
 the app collects nothing and has no server of its own. it needs the internet only for two things: to prepare the iphone it downloads apple's developer disk image [from github](https://github.com/doronz88/DeveloperDiskImage) and gets a signature for it from apple, and once a day it asks github whether there is a newer version. it tells nothing about you or your iphone there. to turn the daily check off, set "updates": false in `%LOCALAPPDATA%\OpenMirroring\viewer.json`.
 
@@ -102,7 +110,7 @@ you need windows 10 or 11 x64, an iphone with ios 27 or later and a wi-fi networ
 
 you pair once, after that the iphone connects by itself. if windows firewall asks, allow network access.
 
-windows may warn about an unknown publisher because the file has no paid signature. its sha-256 is in `SHA256SUMS.txt` next to it. to uninstall, choose "remove the app…" in the right-click menu: it deletes itself, your pairing, settings and shortcuts, your recordings stay.
+windows may warn about an unknown publisher because the file has no paid signature. its sha-256 is in `SHA256SUMS.txt` next to it. to uninstall, choose "remove the app" in the right-click menu: it deletes itself, your pairing, settings and shortcuts, your recordings stay.
 
 ## shortcuts
 
@@ -128,7 +136,7 @@ windows may warn about an unknown publisher because the file has no paid signatu
 | find an app | <kbd>F4</kbd> or <kbd>Ctrl</kbd> + <kbd>K</kbd> | `apps` |
 | siri | <kbd>Ctrl</kbd> + <kbd>S</kbd> | `siri` |
 | lock | <kbd>Ctrl</kbd> + <kbd>L</kbd> | `lock` |
-| wake and swipe up the lock screen (you enter the passcode) | <kbd>Ctrl</kbd> + <kbd>U</kbd> | `unlock` |
+| wake and swipe up the lock screen (auto-entry types the passcode too) | <kbd>Ctrl</kbd> + <kbd>U</kbd> | `unlock` |
 | dim the iphone's own screen | <kbd>Ctrl</kbd> + <kbd>D</kbd> | `dim` |
 | iphone volume up, down | <kbd>Ctrl</kbd> + <kbd>]</kbd>, <kbd>Ctrl</kbd> + <kbd>[</kbd> | `volume-up`, `volume-down` |
 | mute the iphone | <kbd>Ctrl</kbd> + <kbd>\\</kbd> | `mute` |
@@ -137,13 +145,15 @@ windows may warn about an unknown publisher because the file has no paid signatu
 | paste from the computer | <kbd>Ctrl</kbd> + <kbd>V</kbd> | `paste` |
 | only put it on the iphone clipboard | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> | `push` |
 | copy text from the screen | <kbd>Alt</kbd> + <kbd>C</kbd> | `words` |
+| scan a qr code | <kbd>Alt</kbd> + <kbd>Q</kbd> | `scan` |
+| passcode auto-entry | <kbd>Alt</kbd> + <kbd>P</kbd> | `passcode` |
 | screenshot to clipboard | <kbd>Ctrl</kbd> + <kbd>P</kbd> | `shot` |
 | start or stop recording | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> | `record` |
 | on-screen keyboard | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd> | `keyboard` |
 | turn the picture | <kbd>Alt</kbd> + <kbd>H</kbd> | `turn` |
 | full screen | <kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd> | `full` |
 | window larger, smaller, usual size | <kbd>Ctrl</kbd> + <kbd>+</kbd>, <kbd>Ctrl</kbd> + <kbd>−</kbd>, <kbd>Ctrl</kbd> + <kbd>0</kbd> | `zoom-in`, `zoom-out`, `zoom` |
-| quit | <kbd>Ctrl</kbd> + <kbd>W</kbd> or <kbd>Ctrl</kbd> + <kbd>Q</kbd> | `quit` |
+| close the app | <kbd>Ctrl</kbd> + <kbd>W</kbd> or <kbd>Ctrl</kbd> + <kbd>Q</kbd> | `quit` |
 
 close the app, open `%LOCALAPPDATA%\OpenMirroring\viewer.json` and add your keys to `keys`, for example:
 
@@ -159,7 +169,7 @@ close the app, open `%LOCALAPPDATA%\OpenMirroring\viewer.json` and add your keys
 | --- | --- |
 | no picture | unlock the iphone. during a call, while the camera is open or sound is being recorded, ios does not share the screen, the picture comes back by itself |
 | the iphone does not connect | check that both are on the same network and developer mode is on |
-| pairing does not work | choose "reset pairing…" in the menu, delete the old entry in paired computers and pair again |
+| pairing does not work | choose "reset pairing" in the menu, delete the old entry in paired computers and pair again |
 | it types in the wrong language | the iphone takes the language from windows, add that language on the iphone as well |
 | text is not recognised | add the language you need in the windows language settings |
 

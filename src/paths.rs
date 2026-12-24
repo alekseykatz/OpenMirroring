@@ -33,10 +33,11 @@ pub fn pair_files() -> Vec<PathBuf> {
     files
 }
 
-/// Deletes every saved pair. True when nothing is left.
+/// Deletes every saved pair and the code of its phone. True when nothing is left.
 pub fn forget_pair() -> bool {
     for file in pair_files() {
         let _ = std::fs::remove_file(file.with_extension("address"));
+        let _ = std::fs::remove_file(file.with_extension("code"));
         let _ = std::fs::remove_file(file);
     }
     pair_files().is_empty()

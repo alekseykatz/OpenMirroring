@@ -33,6 +33,11 @@ fn address_file(pair: &Path) -> PathBuf {
 }
 
 impl Pair {
+    /// Where the code of this phone is kept, when the user has saved it.
+    pub fn code_file(&self) -> PathBuf {
+        self.path.with_extension("code")
+    }
+
     /// Where the phone was the last time.
     pub fn address(&self) -> Option<SocketAddr> {
         std::fs::read_to_string(address_file(&self.path)).ok()?.trim().parse().ok()

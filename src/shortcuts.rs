@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::config::Config;
 
 /// The name and the usual combinations.
-const ACTIONS: [(&str, &[&str]); 27] = [
+const ACTIONS: [(&str, &[&str]); 29] = [
     ("home", &["Esc", "Ctrl+H"]),
     ("lock", &["Ctrl+L"]),
     ("siri", &["Ctrl+S"]),
@@ -23,6 +23,8 @@ const ACTIONS: [(&str, &[&str]); 27] = [
     ("shot", &["Ctrl+P"]),
     ("record", &["Ctrl+Shift+R"]),
     ("words", &["Alt+C"]),
+    ("scan", &["Alt+Q"]),
+    ("passcode", &["Alt+P"]),
     ("turn", &["Alt+H"]),
     ("copy", &["Ctrl+C"]),
     ("paste", &["Ctrl+V"]),

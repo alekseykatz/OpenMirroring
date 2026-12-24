@@ -34,6 +34,8 @@ pub enum Icon {
     Check,
     Plus,
     Search,
+    /// A QR code.
+    Code,
 }
 
 /// Line symbols on a grid of 20 by 20.
@@ -119,6 +121,15 @@ fn symbol(p: &Painter, name: Icon, c: Colour, weight: f32) {
         Icon::Search => {
             p.ring((8.8, 8.8), 5.6, c, weight);
             line(&[(13.0, 13.0), (17.2, 17.2)]);
+        }
+        Icon::Code => {
+            for (x, y) in [(3.0, 3.0), (11.6, 3.0), (3.0, 11.6)] {
+                p.round_line(rect(x, y, 5.4, 5.4), 1.2, c, weight);
+                p.round(rect(x + 1.9, y + 1.9, 1.6, 1.6), 0.3, c);
+            }
+            for (x, y) in [(11.4, 11.4), (15.6, 11.4), (13.5, 13.5), (11.4, 15.6), (15.6, 15.6)] {
+                p.round(rect(x, y, 1.9, 1.9), 0.3, c);
+            }
         }
     }
 }

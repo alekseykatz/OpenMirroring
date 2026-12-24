@@ -1,6 +1,7 @@
 //! The windows of the program, drawn with Direct2D.
 pub mod app;
 pub mod art;
+mod card;
 mod cover;
 mod desktop;
 pub mod drag;
@@ -52,7 +53,7 @@ pub enum Act {
     Notices,
     /// One page back in the app.
     Back,
-    /// Wakes the phone and pushes its lock screen up. The code is for the user to type.
+    /// Wakes the phone and pushes its lock screen up. The code is for the user to type, unless it is saved.
     Unlock,
     /// Shows or hides the keyboard on the screen of the phone.
     Keyboard,
@@ -65,6 +66,21 @@ pub enum Act {
     Shot,
     /// Copies words from the screen, or all of them when it is asked for twice.
     Words,
+    /// Reads the QR code that can be seen now.
+    Scan,
+    /// Opens or copies what it holds.
+    OpenFound,
+    CopyFound,
+    CloseCard,
+    /// Shows where the code of the phone is typed, saved and deleted.
+    Passcode,
+    /// Saves what was typed. Without that it turns the saved code on or off.
+    SaveCode,
+    ForgetCode,
+    /// Whether the code is typed only after a press of the side button or a tap.
+    OnlyPressed,
+    /// The phone is locked together with Windows, or not any more.
+    LockWith,
     /// Turns the picture by a quarter.
     Turn,
     Record,

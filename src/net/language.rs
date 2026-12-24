@@ -3,19 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use idevice::Idevice;
-use plist::Value;
 use tokio::sync::{Notify, watch};
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
 
+use super::journal::{self, Journal};
 use super::phone::Phone;
-use super::{Fail, Res, within};
+use super::{Res, within};
 
-const SERVICE: &str = "com.apple.os_trace_relay.shim.remote";
 const PROCESS: &str = "kbd";
-/// The fixed part at the beginning of every line, and where the lengths of the texts stand in it.
-const HEAD: usize = 129;
-const LENGTHS: usize = 107;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Heard {
@@ -65,16 +60,16 @@ pub async fn follow(phone: Phone, heard: watch::Sender<Heard>, doubt: Arc<Notify
 
 /// Ends when the phone has started the process anew.
 async fn listen(phone: &Phone, heard: &watch::Sender<Heard>, doubt: &Notify) -> Res<()> {
-    let process = within(10.0, keyboard(phone)).await?;
-    let (mut line, _) = within(10.0, ask(phone, "StartActivity", process)).await?;
+    let process = within(10.0, journal::process(phone, PROCESS)).await?;
+    let mut journal = within(10.0, Journal::open(phone, process)).await?;
     // What was told by an earlier process may not be true any more.
     heard.send_modify(|h| (h.open, h.opened, h.language) = (true, h.opened.wrapping_add(1), String::new()));
     loop {
         // The phone may start the process anew, and then nothing would come any more.
-        let first = tokio::select! {
-            first = line.read_raw(1) => first?,
+        tokio::select! {
+            begun = journal.wait() => begun?,
             _ = async { tokio::select! { _ = tokio::time::sleep(Duration::from_secs(30)) => {} _ = doubt.notified() => {} } } => {
-                if within(10.0, keyboard(phone)).await? != process {
+                if within(10.0, journal::process(phone, PROCESS)).await? != process {
                     crate::log!("language", "the phone has started its keyboard process anew");
                     return Ok(());
                 }
@@ -82,51 +77,10 @@ async fn listen(phone: &Phone, heard: &watch::Sender<Heard>, doubt: &Notify) -> 
                 continue;
             }
         };
-        if first.first() != Some(&2) {
-            return Err(Fail::Link(-980, "a strange line in the journal".into()));
-        }
-        let size = line.read_raw(4).await?;
-        let entry = line.read_raw(u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize).await?;
-        if let Some(language) = message(&entry).and_then(language) {
+        if let Some(language) = journal::message(&journal.line().await?).and_then(language) {
             heard.send_modify(|h| (h.language, h.count) = (language, h.count.wrapping_add(1)));
         }
     }
-}
-
-/// The number of the keyboard process.
-async fn keyboard(phone: &Phone) -> Res<i64> {
-    let (_, answer) = ask(phone, "PidList", -1).await?;
-    let named = |about: &Value| about.as_dictionary().and_then(|a| a.get("ProcessName")?.as_string()) == Some(PROCESS);
-    answer.as_dictionary().and_then(|a| a.get("Payload")?.as_dictionary())
-        .and_then(|all| all.iter().find(|(_, about)| named(about))?.0.parse().ok())
-        .ok_or_else(|| Fail::Link(-981, "no keyboard process".into()))
-}
-
-/// Opens the journal and asks it for something.
-async fn ask(phone: &Phone, request: &str, process: i64) -> Res<(Idevice, Value)> {
-    let mut line = Idevice::new(phone.open(SERVICE).await?, "");
-    line.rsd_checkin().await?;
-    let question: plist::Dictionary = [
-        ("Request", Value::from(request)), ("Pid", process.into()),
-        ("MessageFilter", 65_535i64.into()), ("StreamFlags", 60i64.into()),
-    ].into_iter().map(|(key, value)| (key.to_string(), value)).collect();
-    let wrong = |e: plist::Error| Fail::Link(-982, e.to_string());
-    let mut body = Vec::new();
-    Value::from(question).to_writer_binary(&mut body).map_err(wrong)?;
-    line.send_raw(&[&(body.len() as u32).to_be_bytes()[..], &body].concat()).await?;
-    line.read_raw(1).await?;
-    let size = line.read_raw(4).await?;
-    let answer = line.read_raw(u32::from_be_bytes([size[0], size[1], size[2], size[3]]) as usize).await?;
-    Ok((line, Value::from_reader(std::io::Cursor::new(answer)).map_err(wrong)?))
-}
-
-/// The text of a line: after the fixed part come the names of the process and of the library.
-fn message(entry: &[u8]) -> Option<&[u8]> {
-    let length = |at: usize| Some(u16::from_le_bytes([*entry.get(at)?, *entry.get(at + 1)?]) as usize);
-    let (library, text) = (length(LENGTHS)?, length(LENGTHS + 2)?);
-    let rest = entry.get(HEAD..)?;
-    let start = rest.iter().position(|byte| *byte == 0)? + 1 + library;
-    rest.get(start..start + text)
 }
 
 /// The language, when the line says that the keyboard now writes in it.

@@ -443,6 +443,14 @@ impl Media {
         self.lost();
     }
 
+    /// The phone was unlocked: its picture is asked for at once, without the usual pause.
+    pub fn hurry(&self) {
+        let mut watch = self.watch.lock().unwrap();
+        if watch.silent {
+            (watch.restarts, watch.restarted) = (0, None);
+        }
+    }
+
     fn may_ask(&self, pause: Duration) -> bool {
         let mut watch = self.watch.lock().unwrap();
         let due = watch.refreshed.elapsed() >= pause;

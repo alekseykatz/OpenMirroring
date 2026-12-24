@@ -14,7 +14,7 @@ impl Config {
         let mut values = json!({
             "scale": 0.0, "muted": false, "on_top": false, "frame": true, "sides": true, "gpu": true,
             "centre": null, "phone": "", "model": "", "language": "auto", "keys": {}, "dimmed": null,
-            "updates": true, "asked": 0
+            "updates": true, "asked": 0, "unlock": false, "unlock_failed": 0, "only_pressed": false, "lock_with": false
         });
         let values = values.as_object_mut().map(std::mem::take).unwrap_or_default();
         let mut config = Config { path, values };

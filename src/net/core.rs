@@ -59,6 +59,16 @@ impl Service {
         Ok(self.wire.recv().await?)
     }
 
+    /// The same without waiting: what comes back is heard with `hear`.
+    pub async fn tell(&mut self, request: XPCObject) -> Res<()> {
+        Ok(self.wire.send_object(request, true).await?)
+    }
+
+    /// The next message, whichever way it comes.
+    pub async fn hear(&mut self) -> Res<plist::Dictionary> {
+        Ok(self.wire.recv_any().await?.into_dictionary().unwrap_or_default())
+    }
+
     /// Runs a command and returns what the phone answers.
     pub async fn call(&mut self, feature: &str, input: XPCObject, action: Option<&str>) -> Res<plist::Dictionary> {
         Ok(self.ask(feature, input, action).await?.into_dictionary().unwrap_or_default())

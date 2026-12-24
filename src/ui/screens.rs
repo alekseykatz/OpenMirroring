@@ -17,7 +17,8 @@ pub enum Screen<'a> {
     Connecting { name: &'a str, phase: f32, again: bool },
     /// `since`: how long this stage has been there.
     Pairing { stage: &'a Stage, phase: f32, since: Entry },
-    Locked { back: Option<&'a ID2D1Bitmap1>, busy: bool },
+    /// `code`: it is saved, so that the program can unlock the phone.
+    Locked { back: Option<&'a ID2D1Bitmap1>, busy: bool, code: bool },
     Failed { detail: &'a str },
 }
 
@@ -63,15 +64,15 @@ pub fn draw(p: &Painter, r: Rect, screen: &Screen, look: &Look) -> Links {
             links
         }
         Screen::Pairing { stage, phase, since } => pairing(p, r, look, stage, *phase, *since),
-        Screen::Locked { back, busy } => {
+        Screen::Locked { back, busy, code } => {
             let (title, detail) = if *busy {
                 ("iPhone занят", "Идёт звонок, работает камера или запись звука. Изображение вернётся само.")
             } else {
                 ("Нет изображения с iPhone", "Он заблокирован или занят звонком. Изображение вернётся само.")
             };
-            message(p, r, look, Message {
-                back: *back, symbol: Some(Icon::Lock), title, detail, first: Some(("Подключиться заново", Act::Reconnect)), ..plain
-            })
+            let again = ("Подключиться заново", Act::Reconnect);
+            let (first, second) = if *code { (("Разблокировать", Act::Unlock), Some(again)) } else { (again, None) };
+            message(p, r, look, Message { back: *back, symbol: Some(Icon::Lock), title, detail, first: Some(first), second })
         }
         Screen::Failed { detail } => message(p, r, look, Message {
             symbol: Some(Icon::Warning), title: "Не удалось подключиться", detail,
@@ -88,7 +89,7 @@ pub fn question(p: &Painter, r: Rect, title: &str, text: &str, yes: &str, look: 
 }
 
 /// Comes up from a little below.
-fn rise(p: &Painter, share: f32, draw: impl FnOnce()) {
+pub(super) fn rise(p: &Painter, share: f32, draw: impl FnOnce()) {
     if share >= 1.0 {
         draw();
     } else if share > 0.0 {
@@ -105,7 +106,7 @@ fn fitted(p: &Painter, r: Rect, text: &str, size: f32, weight: i32, colour: Colo
 
 /// Gives way a little when it is pressed. `back` is the colour of the most important button, the others are of glass.
 #[allow(clippy::too_many_arguments)]
-fn button(p: &Painter, s: &Skin, r: Rect, label: &str, size: f32, ink: Colour, back: Option<Colour>, touch: Touch) {
+pub(super) fn button(p: &Painter, s: &Skin, r: Rect, label: &str, size: f32, ink: Colour, back: Option<Colour>, touch: Touch) {
     p.sized(r.centre(), 1.0 - 0.05 * touch.press, || {
         let radius = r.h / 2.0;
         let shape = p.kit.squircle(r, radius);

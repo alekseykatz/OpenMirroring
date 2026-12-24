@@ -15,7 +15,7 @@ use super::clipboard::{Clip, Clipboard};
 use super::hid::{Command, Flags, Queued, Worker};
 use super::stream::{Feed, Media, News};
 use super::tools::{Job, Outcome, Tools, keep_awake, light_up};
-use super::{Fail, Res, front, image, language, pair, phone, within};
+use super::{Fail, Res, front, image, language, lock, pair, phone, within};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -23,6 +23,16 @@ pub enum Event {
     Progress(&'static str),
     /// The name of the phone, as set on the phone, and its model, such as "iPhone18,1".
     Device(String, String),
+    /// Where the code of this phone is kept, when there is one.
+    Phone(PathBuf),
+    /// Whether the phone is locked; None when it does not tell.
+    Locked(Option<bool>),
+    /// Whether the screen of the phone is lit; None when it does not tell.
+    Lit(Option<bool>),
+    /// The side button of the phone itself or a tap has lit its screen.
+    Pressed,
+    /// Whether the saved code has unlocked the phone; None when it could not be typed.
+    Entered(Option<bool>),
     /// The first picture is here.
     Live,
     Suspended(bool),
@@ -77,6 +87,8 @@ struct Shared {
     live: AtomicBool,
     /// The window wants to know at once which app is open.
     front: Arc<Notify>,
+    /// The window wants to know when the side button of the locked phone is pressed.
+    button: watch::Sender<bool>,
 }
 
 const RETRY: &str = "Разблокируйте iPhone, проверьте Wi-Fi и режим разработчика. Если пары ещё нет, нажмите «Создать пару».";
@@ -138,6 +150,11 @@ impl Session {
     /// Asks which app is open. An answer comes only when it is another one than before.
     pub fn look_in_front(&self) {
         self.shared.front.notify_one();
+    }
+
+    /// Whether a press of the side button on the locked phone is to be told.
+    pub fn await_button(&self, wanted: bool) {
+        self.shared.button.send_if_modified(|now| std::mem::replace(now, wanted) != wanted);
     }
 
     /// Ends the session; the Ended event follows.
@@ -206,6 +223,7 @@ impl Work {
             image::ensure(&phone).await?;
             let name = device_name(&phone).await.unwrap_or_else(|| pairs[index].name.clone());
             (self.events)(Event::Device(name, model));
+            (self.events)(Event::Phone(pairs[index].code_file()));
             Ok(phone)
         }).await
     }
@@ -241,8 +259,9 @@ impl Work {
                 let jobs = self.job_queue.take().expect("a session runs once");
                 let (tell, heard) = watch::channel(language::Heard::default());
                 let doubt = Arc::new(Notify::new());
+                let (tell_lock, locked) = watch::channel(None);
                 let worker = Worker::new(phone.clone(), clipboard.clone(), self.events.clone(), self.flags.clone(), heard,
-                    doubt.clone());
+                    doubt.clone(), locked.clone());
                 let helpers = [
                     tokio::spawn(worker.run(gate(commands, halt.clone(), 256))),
                     tokio::spawn(Tools::new(phone.clone())
@@ -254,6 +273,9 @@ impl Work {
                 tasks.push(tokio::spawn(sync_clipboard(clipboard, self.events.clone())));
                 tasks.push(tokio::spawn(front::follow(phone.clone(), self.events.clone(), self.shared.front.clone())));
                 tasks.push(tokio::spawn(language::follow(phone.clone(), tell, doubt)));
+                tasks.push(tokio::spawn(lock::follow(phone.clone(), self.events.clone(), tell_lock)));
+                tasks.push(tokio::spawn(lock::button(phone.clone(), self.events.clone(), self.shared.button.subscribe())));
+                tasks.push(tokio::spawn(hurry(media.clone(), locked)));
                 tokio::select! {
                     _ = stopped.wait_for(|stop| *stop) => {}
                     _ = ended.wait_for(|end| *end) => {}
@@ -310,6 +332,15 @@ impl Work {
             if want_key.swap(false, Relaxed) {
                 media.want_key();
             }
+        }
+    }
+}
+
+/// The picture comes back sooner when the phone is unlocked.
+async fn hurry(media: Arc<Media>, mut locked: watch::Receiver<Option<bool>>) {
+    while locked.changed().await.is_ok() {
+        if *locked.borrow_and_update() == Some(false) {
+            media.hurry();
         }
     }
 }

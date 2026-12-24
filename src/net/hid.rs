@@ -15,9 +15,11 @@ use tokio::time::{Instant, sleep};
 use super::clipboard::{Clip, Clipboard};
 use super::grab::{self, Copied};
 use super::language::{self, Heard};
+use super::lock;
 use super::phone::{Phone, Wire};
 use super::session::{Event, Events};
 use super::{Fail, Res, within};
+use crate::code::Code;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Button {
@@ -117,6 +119,9 @@ pub enum Command {
     Grab { folder: PathBuf, open: Vec<Queued>, close: Vec<Queued> },
     /// The same, but these touches press "Copy" in a menu of the app.
     GrabBy { folder: PathBuf, touches: Vec<Queued> },
+    /// Opens the locked phone with its code. `home`: it has a home button. `lit`: somebody has just
+    /// lit it. The Entered event follows.
+    Unlock { code: Code, home: bool, lit: bool },
     /// Puts these files on the phone's clipboard. The Given event follows.
     Give(Vec<PathBuf>),
 }
@@ -133,6 +138,9 @@ const CMD: u16 = 0xE3;
 const SPACE: u16 = 0x2C;
 const C: u16 = 0x06;
 const V: u16 = 0x19;
+const DELETE: u16 = 0x2A;
+const ENTER: u16 = 0x28;
+const SHIFT: u16 = 0xE1;
 const NOT_GIVEN: &str = "Не удалось отправить. Разблокируйте iPhone и повторите";
 
 #[derive(Default)]
@@ -152,6 +160,8 @@ pub struct Worker {
     buttons: Option<IndigoHidClient<Wire>>,
     keyboard: Option<MainKeyboardService>,
     heard: watch::Receiver<Heard>,
+    /// Whether the phone is locked, when it tells.
+    locked: watch::Receiver<Option<bool>>,
     /// Rung when nothing was heard.
     doubt: Arc<Notify>,
     /// How often the phone had told a language when its keyboard was connected. That keyboard has a language of its
@@ -174,6 +184,30 @@ pub struct Worker {
     silent: bool,
 }
 
+/// How the code goes in, in milliseconds: first as fast as iOS usually takes it, and if that has failed with plenty of time.
+struct Pace {
+    /// From the lit screen until it can be swiped.
+    lit: u64,
+    /// The finger stays at the edge first.
+    hold: u64,
+    step: u64,
+    /// Until the field for the code is there.
+    slide: u64,
+    key: u64,
+    /// Until the phone tells that it is unlocked.
+    wait: u64,
+}
+
+const PACES: [Pace; 2] = [
+    Pace { lit: 230, hold: 40, step: 10, slide: 350, key: 16, wait: 600 },
+    Pace { lit: 500, hold: 90, step: 16, slide: 600, key: 50, wait: 2500 },
+];
+/// The same from the press that lights it, when the phone does not tell whether it is lit.
+const DARK: u64 = 680;
+/// The way up from the lower edge. It has to begin slowly there: iOS puts together what comes within one picture, and a
+/// touch that seems to begin further up only scrolls the messages.
+const RISE: [u16; 7] = [65200, 63500, 58500, 50500, 41500, 32000, 23200];
+
 /// Whether these keys write something: a letter, a digit or a sign, or Shift, which goes ahead of them.
 fn writes(keys: &[u16]) -> bool {
     !keys.iter().any(|k| matches!(k, 0xE0 | 0xE2..=0xE4 | 0xE6 | 0xE7))
@@ -194,10 +228,10 @@ fn millis(ms: u64) -> Duration {
 
 impl Worker {
     pub fn new(phone: Phone, clipboard: Arc<Clipboard>, events: Events, flags: Arc<Flags>, heard: watch::Receiver<Heard>,
-        doubt: Arc<Notify>) -> Self {
+        doubt: Arc<Notify>, locked: watch::Receiver<Option<bool>>) -> Self {
         let long_ago = Instant::now() - Duration::from_secs(1);
         Worker {
-            phone, clipboard, events, flags, heard, doubt, universal: None, buttons: None, keyboard: None, contact: None,
+            phone, clipboard, events, flags, heard, doubt, locked, universal: None, buttons: None, keyboard: None, contact: None,
             since: 0, want: String::new(), stuck: None,
             fingers: None, began: long_ago, ended: long_ago, moved: long_ago, pressed: Vec::new(),
             silent: false,
@@ -214,6 +248,7 @@ impl Worker {
                     match command {
                         Command::Grab { .. } => (self.events)(Event::Grabbed(Vec::new())),
                         Command::Give(_) => (self.events)(Event::Given(Some(NOT_GIVEN))),
+                        Command::Unlock { .. } => (self.events)(Event::Entered(None)),
                         _ => {}
                     }
                     next = queue.try_recv().ok().map(|(command, _)| command);
@@ -232,13 +267,19 @@ impl Worker {
             let grab = matches!(command, Command::Grab { .. } | Command::GrabBy { .. });
             let board = matches!(command, Command::Paste(_) | Command::Put(..) | Command::Take);
             let by_itself = matches!(command, Command::Put(_, true));
-            match within(if grab { 30.0 } else if board { 20.0 } else { 6.0 }, self.carry_out(command)).await {
+            let unlock = matches!(command, Command::Unlock { .. });
+            match within(if grab || unlock { 30.0 } else if board { 20.0 } else { 6.0 }, self.carry_out(command)).await {
                 Ok(()) => {}
                 Err(fail) if grab => {
                     crate::log!("grab", "{}", fail.short());
                     self.forget();
                     self.clipboard.hush(false);
                     (self.events)(Event::Grabbed(Vec::new()));
+                }
+                Err(fail) if unlock => {
+                    crate::log!("unlock", "{}", fail.short());
+                    self.forget();
+                    (self.events)(Event::Entered(None));
                 }
                 Err(Fail::Text(text)) => (self.events)(Event::Notice(text)),
                 Err(fail) => {
@@ -407,6 +448,11 @@ impl Worker {
                 self.collect(before, None, false, folder);
                 Ok(())
             }
+            Command::Unlock { code, home, lit } => {
+                let opened = self.unlock(&code, home, lit).await?;
+                (self.events)(Event::Entered(Some(opened)));
+                Ok(())
+            }
             Command::Give(files) => {
                 let (clipboard, events) = (self.clipboard.clone(), self.events.clone());
                 // The phone can be used meanwhile.
@@ -541,6 +587,110 @@ impl Worker {
             clipboard.hush(false);
             events(Event::Grabbed(files.unwrap_or_default()));
         });
+    }
+
+    /// Asks the phone itself, and only if it does not answer takes what it has told before.
+    async fn is_locked(&self) -> bool {
+        match within(2.0, lock::now(&self.phone)).await {
+            Ok(locked) => locked,
+            Err(_) => *self.locked.borrow() == Some(true),
+        }
+    }
+
+    async fn tap(&mut self, key: u16, pause: u64) -> Res<()> {
+        for keys in [&[key][..], &[]] {
+            self.keys(keys).await?;
+            exactly(Instant::now() + millis(pause)).await;
+        }
+        Ok(())
+    }
+
+    /// Lights the screen, opens the field for the code and types it there. True when the phone is unlocked then.
+    /// It has to say that it is locked right before that: anywhere else the code would end up in whatever is open.
+    /// `lit`: somebody has lit the screen just now, so the home button is not needed for that at first.
+    async fn unlock(&mut self, code: &Code, home: bool, lit: bool) -> Res<bool> {
+        let start = Instant::now();
+        self.release().await?;
+        for (n, pace) in PACES.iter().enumerate() {
+            // At first it has just told so by itself.
+            if (n > 0 || *self.locked.borrow() != Some(true)) && !self.is_locked().await {
+                return Ok(true);
+            }
+            if n > 0 || !lit {
+                self.button(Button::Home, Press::Click).await?;
+                let pressed = Instant::now();
+                // A new keyboard takes a moment.
+                self.keys(&[]).await?;
+                // Twice in a row the home button opens the Wallet.
+                let shines = lock::lit(&self.phone, millis(DARK)).await;
+                crate::log!("unlock", "the screen is lit: {shines}, {} ms", pressed.elapsed().as_millis());
+                exactly(if shines && !home { Instant::now() + millis(pace.lit) } else { pressed + millis(DARK) }).await;
+            } else {
+                self.keys(&[]).await?;
+            }
+            if home {
+                self.button(Button::Home, Press::Click).await?;
+            } else {
+                // The lock screen is always upright.
+                for (step, y) in RISE.into_iter().enumerate() {
+                    self.touch(true, 32768, y).await?;
+                    exactly(Instant::now() + millis(if step == 0 { pace.hold } else { pace.step })).await;
+                }
+                self.touch(false, 32768, RISE[RISE.len() - 1]).await?;
+            }
+            // The field slides in. Meanwhile a face or a finger may have been faster.
+            let slides = Instant::now();
+            if !self.is_locked().await {
+                crate::log!("unlock", "opened without the code");
+                return Ok(true);
+            }
+            exactly(slides + millis(pace.slide)).await;
+            if n > 0 {
+                // Some digits may still be in it.
+                for _ in 0..=code.count() {
+                    self.tap(DELETE, PACES[0].key).await?;
+                }
+                sleep(millis(350)).await;
+            }
+            if *self.locked.borrow() == Some(false) {
+                crate::log!("unlock", "opened without the code");
+                return Ok(true);
+            }
+            if n > 0 && code.letters() && !matches!(self.heard.borrow().language.as_str(), "" | "en") {
+                // The letters may have come in another language.
+                self.step(1).await?;
+            }
+            for (shift, key) in code.keys() {
+                if shift {
+                    self.keys(&[SHIFT]).await?;
+                    exactly(Instant::now() + millis(pace.key)).await;
+                    self.keys(&[SHIFT, key]).await?;
+                    exactly(Instant::now() + millis(pace.key)).await;
+                    self.tap(SHIFT, pace.key).await?;
+                } else {
+                    self.tap(key, pace.key).await?;
+                }
+            }
+            if code.enter() {
+                self.tap(ENTER, pace.key).await?;
+            }
+            let opened = self.locked.wait_for(|locked| *locked == Some(false));
+            if tokio::time::timeout(millis(pace.wait), opened).await.is_ok_and(|locked| locked.is_ok()) {
+                crate::log!("unlock", "opened with the code, try {}, {} ms", n + 1, start.elapsed().as_millis());
+                return Ok(true);
+            }
+        }
+        if !code.enter() && self.is_locked().await {
+            // Four or six digits, but the phone has it as one of any length.
+            self.tap(ENTER, PACES[1].key).await?;
+            let opened = self.locked.wait_for(|locked| *locked == Some(false));
+            if tokio::time::timeout(millis(PACES[1].wait), opened).await.is_ok_and(|locked| locked.is_ok()) {
+                crate::log!("unlock", "opened with Enter after the code, {} ms", start.elapsed().as_millis());
+                return Ok(true);
+            }
+        }
+        crate::log!("unlock", "still locked after {} ms", start.elapsed().as_millis());
+        Ok(false)
     }
 
     /// Asks the app on the screen to copy.

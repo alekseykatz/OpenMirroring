@@ -4,6 +4,7 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::core::Result;
 
 use super::paint::Rect;
@@ -50,6 +51,15 @@ pub fn part(p: &Pixels, area: Rect) -> Pixels {
     Pixels { width: w as u32, height: h as u32, data }
 }
 
+/// Every text is read on a thread of its own. When the last of them ended, Windows would unload the recognition, while
+/// this program still has the way to it: the next text would end the program. So it stays loaded.
+fn keep_loaded() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+}
+
 fn bitmap(p: &Pixels) -> Result<SoftwareBitmap> {
     let writer = DataWriter::new()?;
     writer.WriteBytes(&p.data)?;
@@ -77,6 +87,7 @@ fn sense(text: &str) -> (i32, i32) {
 /// Reads everything, line by line. None when Windows cannot read any language. Takes a while, and COM has to be there
 /// for the thread.
 pub fn text(p: &Pixels) -> Result<Option<String>> {
+    keep_loaded();
     let small;
     let p = if p.width.max(p.height) > OcrEngine::MaxImageDimension()? { small = halved(p); &small } else { p };
     let bitmap = bitmap(p)?;
@@ -95,6 +106,7 @@ pub fn text(p: &Pixels) -> Result<Option<String>> {
 /// Finds one of these words and returns its middle in shares of the width and the height. Takes a while, and COM has
 /// to be there for the thread.
 pub fn find(p: &Pixels, wanted: &[&str]) -> Result<Option<(f64, f64)>> {
+    keep_loaded();
     let small;
     let p = if p.width.max(p.height) > OcrEngine::MaxImageDimension()? { small = halved(p); &small } else { p };
     let bitmap = bitmap(p)?;

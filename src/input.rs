@@ -251,6 +251,10 @@ impl Input {
         if let Some((_, pause)) = self.out[from..].iter_mut().find(|(c, _)| matches!(c, Command::Touch { .. })).filter(|_| dark) {
             *pause = Duration::from_millis(700);
         }
+        // It has to begin slowly at the edge, or iOS only scrolls the messages.
+        if let Some((_, pause)) = self.out[from..].iter_mut().filter(|(c, _)| matches!(c, Command::Touch { .. })).nth(1) {
+            *pause = Duration::from_millis(40);
+        }
     }
 
     /// The same with a home button: one press lights the screen, the next one unlocks.

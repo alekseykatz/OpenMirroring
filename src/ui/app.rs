@@ -16,16 +16,20 @@ use windows::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipbo
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, ReleaseCapture, SetCapture, ToUnicodeEx,
 };
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{GUID, PCWSTR, Result, w};
+use windows::core::{GUID, HSTRING, PCWSTR, Result, w};
 
 use super::Act;
 use super::art::{self, ALARM, BAR, BLUE, BODY, Caption, Icon};
+use super::card::Card;
 use super::drag::{self, Ghost};
 use super::menu::{Item, Menu, Tip};
 use super::motion::{self, Entry, Heat, Layer, soft};
@@ -41,6 +45,7 @@ use super::shrink::Shrinker;
 use super::surface::{self, Surface};
 use super::tile;
 use crate::board::{self, Pixels};
+use crate::code::{self, Code};
 use crate::config::Config;
 use crate::input::{self, Input};
 use crate::lang::{self, tr};
@@ -57,6 +62,7 @@ use crate::net::pair::{self, Stage};
 use crate::net::session::{Event, NO_PAIR, Outputs, Session};
 use crate::net::tools::{Job, Outcome};
 use crate::net::update;
+use crate::qr::{self, Found};
 use crate::remove;
 use crate::shortcuts::{self, Held};
 
@@ -93,6 +99,14 @@ const MOST_IMAGE: usize = 25 << 20;
 const MOST_TEXT: usize = 4 << 20;
 /// How long a lost connection is tried again, in seconds.
 const PATIENCE: u64 = 30 * 60;
+/// How long the phone stays locked before its code is typed.
+const LOCKED_FOR: Duration = Duration::from_millis(700);
+/// A second press of the lock button comes within this time, when the phone has not told yet that it is locked.
+const AGAIN: Duration = Duration::from_secs(1);
+/// Typing the code never takes longer.
+const TYPING: Duration = Duration::from_secs(12);
+/// So many times in a row a code may be wrong. The phone itself would allow a few more.
+const WRONG: f64 = 2.0;
 /// Less than this share of the screen changes all the time.
 const CHANGED: f32 = 0.035;
 
@@ -115,6 +129,8 @@ enum News {
     Entry(u32, Option<(f64, f64)>),
     /// The words on the screen, or what to say instead.
     Words(u32, std::result::Result<String, &'static str>),
+    /// The QR code on the screen.
+    Code(u32, Option<Found>),
     Drag(Drag),
 }
 
@@ -240,6 +256,9 @@ const OPENED: f32 = 0.05;
 const TAKING: &str = "Беру с iPhone…";
 const SENDING: &str = "Отправляю на iPhone…";
 const LOADING: &str = "Скачиваю обновление…";
+/// The caret can be seen for so long, and then not.
+const BLINK: u128 = 530;
+const SCANNING: &str = "Ищу QR-код…";
 
 /// Between two pictures while nobody can see the window: the previews of Windows still show them.
 const GLIMPSE: Duration = Duration::from_millis(500);
@@ -285,6 +304,32 @@ struct Toast {
     until: Instant,
 }
 
+/// The lock of the phone, for unlocking it without the user.
+#[derive(Default)]
+struct Guard {
+    /// As the phone tells it; None when it does not.
+    locked: Option<bool>,
+    /// Its screen is dark, as it tells itself.
+    dark: bool,
+    /// When the code is to be typed.
+    at: Option<Instant>,
+    /// It was typed already for this lock. A wrong code must not be typed again and again.
+    tried: bool,
+    /// When the user has locked the phone with this program.
+    pressed: Option<Instant>,
+    /// The side button of the phone has lit it already.
+    lit: bool,
+    /// The button was pressed once more, so the phone shall not stay locked.
+    wanted: bool,
+    /// The press of the side button in the window has not gone to the phone.
+    kept: bool,
+    /// Since when the code is being typed.
+    typing: Option<Instant>,
+    /// Windows is locked, and whether the phone was locked together with it.
+    away: bool,
+    together: bool,
+}
+
 /// Everything that moves by itself. It follows what the program does and never decides anything.
 struct Show {
     /// Since when the screen and its background are there.
@@ -292,6 +337,7 @@ struct Show {
     ground: Instant,
     search: Layer<Search>,
     question: Layer<Question>,
+    card: Layer<Card>,
     toast: Layer<Toast>,
     pick: Layer<Pick>,
     over: Layer<()>,
@@ -433,6 +479,13 @@ pub struct App {
     cursor: ((i32, i32), Instant),
     toast: Option<Toast>,
     question: Option<Question>,
+    /// What a QR code holds, or the code of the phone being typed.
+    card: Option<Card>,
+    /// Since when the caret in its field stands still, and whether it can be seen now.
+    caret: (Instant, bool),
+    guard: Guard,
+    /// Where the code of the connected phone is kept.
+    code_file: Option<PathBuf>,
     confirmed: Option<Act>,
     drop_record: bool,
     born: Instant,
@@ -725,6 +778,8 @@ pub fn run(config: Config, updated: bool) -> Result<()> {
         SetTimer(Some(main), SPIN, 40, None);
         // Everything copied in Windows is told from now on.
         let _ = AddClipboardFormatListener(main);
+        // And when Windows is locked and unlocked.
+        let _ = WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
     }
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
@@ -777,6 +832,7 @@ pub fn run(config: Config, updated: bool) -> Result<()> {
         }
     }
     receive::stop(main);
+    let _ = unsafe { WTSUnRegisterSessionNotification(main) };
     let (next, removed) = APP.with(|slot| slot.borrow_mut().take()).map_or((None, false), |mut app| {
         let (next, removed) = (app.next.take().filter(|_| app.restart), app.remove);
         if removed {
@@ -825,11 +881,12 @@ impl App {
             from: (1.0, 1.0), to: (1.0, 1.0), morph: None, starts: false, shown: [ROUND; 4], bent: [ROUND; 4], full: false, region: Vec::new(), bar_from: 1.0, bar_goal: 1.0,
             bar_since: now, bar_until: now + Duration::from_secs(4), hover: None, link_hover: None, side_hover: None, side_down: None,
             show: Show {
-                entered: motion::now(), ground: motion::now(), search: Layer::new(), question: Layer::new(), toast: Layer::new(),
+                entered: motion::now(), ground: motion::now(), search: Layer::new(), question: Layer::new(), card: Layer::new(), toast: Layer::new(),
                 pick: Layer::new(), over: Layer::new(), buttons: Heat::new(), sides: Heat::new(), menus: Vec::new(),
             },
             press: Press::None, outside: None, grab: None, carry: None, over: false, giving: false,
             touched: Instant::now(), wondered: false, before: None, ghost: None, shape: Shape::Arrow, cursor: (cursor(), now), toast: None, question: None, confirmed: None,
+            card: None, caret: (now, true), guard: Guard::default(), code_file: None,
             drop_record: false, born: now, active: false, dirty: true, fresh: false, placed: true, kept: None, shrinker: Shrinker::default(), roundabout: Cell::new(false), small: None, menu: None, menu_pressed: false, tip: None,
             tip_shown_at: None, search: None, shelf: Shelf::default(), quit: false,
             shown_at: now, covered: false, cover_at: now, glimpse: now, update_at: None, newer: None, folder: None,
@@ -1153,7 +1210,7 @@ impl App {
 
     /// The mouse is over the phone's screen and not over something of the window.
     fn touches(&self, pos: (f32, f32)) -> bool {
-        self.controls() && self.question.is_none() && self.search.is_none() && self.pick.is_none()
+        self.controls() && self.question.is_none() && self.card.is_none() && self.search.is_none() && self.pick.is_none()
             && self.screen_rect().contains(pos)
             && self.edge_at(pos).is_none() && self.button_at(pos).is_none() && !self.on_bar(pos)
     }
@@ -1202,6 +1259,7 @@ impl App {
             show.search.follow(self.search.as_ref()),
             self.search.as_ref().is_some_and(Search::moving),
             show.question.follow(self.question.as_ref()),
+            show.card.follow(self.card.as_ref()),
             show.toast.follow(self.toast.as_ref()),
             show.pick.follow(self.pick.as_ref()),
             show.over.follow(self.over.then_some(&())),
@@ -1454,7 +1512,7 @@ impl App {
     fn alone(&self) -> bool {
         let show = &self.show;
         self.state == State::Video && self.morph.is_none() && self.old.is_none() && show.search.shown().is_none()
-            && show.pick.shown().is_none() && show.question.shown().is_none() && show.over.shown().is_none() && show.toast.shown().is_none()
+            && show.pick.shown().is_none() && show.question.shown().is_none() && show.card.shown().is_none() && show.over.shown().is_none() && show.toast.shown().is_none()
     }
 
     /// The place of the screen in pixels and how its picture is turned, when nothing else in the window has changed.
@@ -1545,7 +1603,9 @@ impl App {
                     }, &look);
                 }
             }
-            State::Locked => links = screens::draw(p, r, &Screen::Locked { back: self.back.as_ref(), busy: self.busy }, &look),
+            State::Locked => links = screens::draw(p, r, &Screen::Locked {
+                back: self.back.as_ref(), busy: self.busy, code: self.guard.locked == Some(true) && self.coded(),
+            }, &look),
             State::Failed => links = screens::draw(p, r, &Screen::Failed { detail: self.failure }, &look),
         }
         *self.links.borrow_mut() = links;
@@ -1611,6 +1671,16 @@ impl App {
                 p.within(None, share, || art::choice(p, screen, pick.area().map(|a| {
                     rect(screen.x + a.x * screen.w, screen.y + a.y * screen.h, a.w * screen.w, a.h * screen.h)
                 })));
+            }
+            if let Some((card, share)) = show.card.shown() {
+                let touch = |act| show.buttons.of(act);
+                let look = Look { ground: 1.0, ..self.look(show.card.entry(), &touch) };
+                p.within(None, share, || {
+                    let links = card.draw(p, screen, &look, share, self.active.then_some(self.caret.1));
+                    if self.card.is_some() {
+                        *self.links.borrow_mut() = links;
+                    }
+                });
             }
             if let Some((q, share)) = show.question.shown() {
                 let touch = |act| show.buttons.of(act);
@@ -1831,6 +1901,7 @@ impl App {
         self.end_pick();
         (self.hold, self.dropped) = (None, None);
         self.front = None;
+        (self.guard.locked, self.guard.at, self.guard.typing, self.guard.dark) = (None, None, None, false);
         if std::mem::take(&mut self.giving) || self.paste.take().is_some() {
             self.toast = None;
         }
@@ -2040,7 +2111,7 @@ impl App {
 
     /// Once, and only when nothing else is being said.
     fn tell_update(&mut self) {
-        if self.toast.is_none() && self.question.is_none() && self.press == Press::None && self.grab.is_none()
+        if self.toast.is_none() && self.question.is_none() && self.card.is_none() && self.press == Press::None && self.grab.is_none()
             && matches!(self.state, State::Waiting | State::Failed | State::Video)
             && let Some(version) = self.newer.take()
         {
@@ -2106,7 +2177,8 @@ impl App {
     fn idle(&self) -> bool {
         self.recorder.is_none() && !self.saving && self.finishing.iter().all(|film| film.is_finished()) && !self.giving
             && self.paste.is_none() && self.grab.is_none() && self.carry.is_none() && self.pick.is_none() && self.search.is_none()
-            && self.question.is_none() && self.menu.is_none() && self.press == Press::None && self.state != State::Pairing
+            && self.question.is_none() && self.card.is_none() && self.menu.is_none() && self.press == Press::None
+            && self.state != State::Pairing
     }
 
     fn say_updated(&mut self) {
@@ -2379,6 +2451,7 @@ impl App {
                     Ok(_) => self.say("Не удалось прочитать изображение"),
                     Err(text) => self.say(text),
                 },
+                News::Code(number, found) if number == self.number => self.on_code(found),
                 News::Entry(number, found) if number == self.number => self.on_entry(found),
                 News::Update(asked, latest) => self.on_update(asked, latest),
                 News::Loaded(percent) => self.on_loaded(percent),
@@ -2444,6 +2517,15 @@ impl App {
                 }
                 self.dirty = true;
             }
+            Event::Phone(file) => {
+                if self.code_file.as_ref() != Some(&file) {
+                    (self.code_file, self.guard.tried) = (Some(file), false);
+                }
+            }
+            Event::Locked(locked) => self.on_locked(locked),
+            Event::Entered(opened) => self.on_entered(opened),
+            Event::Lit(lit) => self.guard.dark = lit == Some(false),
+            Event::Pressed => self.on_pressed(),
             Event::Live => {
                 self.ask_apps();
                 (self.retry, self.live_at) = (None, Instant::now());
@@ -2764,7 +2846,9 @@ impl App {
 
     fn side_release(&mut self) {
         if let Some(button) = self.side_down.take() {
-            self.send(Command::Button(button, Way::Up));
+            if !std::mem::take(&mut self.guard.kept) {
+                self.send(Command::Button(button, Way::Up));
+            }
             self.dirty = true;
         }
     }
@@ -2804,6 +2888,12 @@ impl App {
             return;
         }
         let screen = self.screen_rect();
+        if self.card.is_some() && action.is_none()
+            && (screen.contains(pos) && self.edge_at(pos).is_none() || self.side_at(pos).is_some())
+        {
+            self.press = self.link_at(pos).map_or(Press::None, Press::Act);
+            return;
+        }
         if action.is_none() && self.search.is_some() && screen.contains(pos) {
             let inside = self.search.as_ref().is_some_and(|s| s.contains(screen, pos));
             match self.search.as_ref().and_then(|s| s.at(screen, pos)) {
@@ -2826,7 +2916,10 @@ impl App {
             self.side_release();
             self.side_down = Some(side);
             self.press = Press::Side(side);
-            self.send(Command::Button(side, Way::Down));
+            self.guard.kept = side == Button::Lock && !self.lock_button();
+            if !self.guard.kept {
+                self.send(Command::Button(side, Way::Down));
+            }
             return;
         }
         if double && self.state == State::Video && action.is_none() && !self.touches(pos) {
@@ -2848,6 +2941,9 @@ impl App {
             self.settle();
             self.press = Press::Resize { edge, anchor, offset: (mouse.0 - held.0, mouse.1 - held.1), size: self.size() };
             self.sync();
+        } else if self.guard.dark && self.lights(pos) {
+            self.light_up();
+            self.press = Press::None;
         } else if self.touches(pos) {
             self.point(pos);
             self.input.press();
@@ -2919,7 +3015,8 @@ impl App {
         {
             self.dirty = true;
         }
-        let side = if self.question.is_none() && self.search.is_none() { self.side_at(pos) } else { None };
+        let free = self.question.is_none() && self.search.is_none() && self.card.is_none();
+        let side = if free { self.side_at(pos) } else { None };
         let hover = if side.is_some() { None } else { self.button_at(pos) };
         if (side, hover) != (self.side_hover, self.hover) {
             (self.side_hover, self.hover) = (side, hover);
@@ -3069,6 +3166,23 @@ impl App {
             }
             return true;
         }
+        if let Some(card) = &mut self.card {
+            let act = match key {
+                0x1B => Some(Act::CloseCard),
+                0x0D if !repeat => card.main(),
+                0x43 if held.ctrl && card.text().is_some() => Some(Act::CopyFound),
+                0x08 => {
+                    card.erase();
+                    None
+                }
+                _ => None,
+            };
+            (self.caret, self.dirty) = ((Instant::now(), true), true);
+            if let Some(act) = act {
+                self.act(act);
+            }
+            return true;
+        }
         if self.search.is_some() {
             let own = shortcuts::combo(key, held).and_then(|k| shortcuts::action(&self.config, &k)) == Some("apps");
             let screen = self.screen_rect();
@@ -3141,8 +3255,9 @@ impl App {
         let (controls, session) = (self.controls(), self.session.is_some());
         let act = match name {
             "copy" | "paste" | "push" | "dim" | "switcher" | "control" | "notices" | "back" | "keyboard"
-            | "words" | "turn" if !controls => return false,
+            | "words" | "scan" | "turn" if !controls => return false,
             "record" if !controls && self.recording.is_none() => return false,
+            "passcode" if crate::paths::pair_files().is_empty() => return false,
             "home" if keys == "Esc" && !controls => return false,
             "home" | "lock" | "siri" | "volume-up" | "volume-down" | "mute" | "shot" | "unlock" if !session => return false,
             // Typed on the phone as Cmd+C.
@@ -3154,6 +3269,8 @@ impl App {
             "shot" => Act::Shot,
             "record" => Act::Record,
             "words" => Act::Words,
+            "scan" => Act::Scan,
+            "passcode" => Act::Passcode,
             "turn" => Act::Turn,
             "switcher" => Act::Switcher,
             "control" => Act::ControlCentre,
@@ -3247,17 +3364,49 @@ impl App {
                 self.pairing = None;
             }
             Act::ResetPair => self.reset_pair(),
-            Act::Press(button) => self.send(Command::Button(button, Way::Click)),
+            Act::Press(button) => {
+                if button != Button::Lock || self.lock_button() {
+                    self.send(Command::Button(button, Way::Click));
+                }
+            }
             Act::Dim => self.job(self.undim().unwrap_or(Job::Dim)),
             Act::Switcher => self.input.switcher(),
             Act::ControlCentre if self.phone().home => self.input.pull_up(),
             Act::ControlCentre => self.input.pull_down(true),
             Act::Notices => self.input.pull_down(false),
             Act::Back => self.input.back(),
+            Act::Unlock if self.guard.locked == Some(true) && self.coded() => self.enter_code(),
             Act::Unlock if self.phone().home => self.input.unlock_by_button(self.state == State::Locked),
             Act::Unlock => self.input.unlock(self.state == State::Locked),
             Act::Keyboard => self.send(Command::Button(Button::Keyboard, Way::Click)),
             Act::Words => self.start_pick(),
+            Act::Scan => self.scan(),
+            Act::OpenFound => {
+                // Only an address that begins with http, see `qr`: Windows gives it to the browser.
+                if let Some(Card::Found(Found::Page { address, .. })) = self.card.take() {
+                    let address = HSTRING::from(address);
+                    unsafe { ShellExecuteW(None, w!("open"), &address, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+                }
+            }
+            Act::CopyFound => {
+                let done = self.card.take().and_then(|card| Some(board::set_text(self.main, card.text()?))) == Some(true);
+                self.say(if done { "Скопировано в буфер обмена" } else { "Не удалось скопировать" });
+            }
+            Act::CloseCard => self.card = None,
+            Act::Passcode => self.show_passcode(),
+            Act::SaveCode => self.save_code(),
+            Act::ForgetCode => self.forget_code(),
+            Act::OnlyPressed => {
+                let wanted = !self.config.flag("only_pressed");
+                self.config.set("only_pressed", wanted);
+                if let Some(Card::Passcode { wait, .. }) = &mut self.card {
+                    *wait = wanted;
+                }
+                self.guard.at = None;
+                self.plan_unlock();
+                self.await_button();
+            }
+            Act::LockWith => self.config.set("lock_with", !self.config.flag("lock_with")),
             Act::Turn => {
                 if let Some(player) = &self.player {
                     player.turn();
@@ -3341,7 +3490,7 @@ impl App {
     }
 
     fn ask(&mut self, title: &'static str, text: &'static str, yes: &'static str, then: Act) {
-        self.search = None;
+        (self.search, self.card) = (None, None);
         self.end_pick();
         self.question = Some(Question { title, text, yes, then });
         unsafe {
@@ -3382,6 +3531,9 @@ impl App {
         self.end_session();
         (self.pairing, self.pair_number) = (None, self.pair_number + 1);
         let done = crate::paths::forget_pair();
+        (self.code_file, self.guard) = (None, Guard { away: self.guard.away, ..Guard::default() });
+        self.config.set("unlock", false);
+        self.config.set("unlock_failed", 0);
         self.config.set("phone", "");
         self.config.set("model", "");
         self.go(State::Waiting);
@@ -3455,8 +3607,253 @@ impl App {
         });
     }
 
+    /// Looks for a QR code in the picture that can be seen now.
+    fn scan(&mut self) {
+        let picture = self.picture.as_ref().filter(|_| self.state == State::Video);
+        let Some(screen) = picture.and_then(|picture| self.kit.screenshot(picture)) else { return };
+        self.say_long(SCANNING);
+        let (post, number) = (self.post.clone(), self.number);
+        std::thread::spawn(move || post.send(News::Code(number, qr::read(&screen))));
+    }
+
+    fn on_code(&mut self, found: Option<Found>) {
+        if self.saying(SCANNING) {
+            (self.toast, self.dirty) = (None, true);
+        }
+        match found {
+            Some(_) if self.question.is_some() => {}
+            Some(found) => {
+                self.input.up();
+                (self.search, self.card, self.dirty) = (None, Some(Card::Found(found)), true);
+            }
+            None => self.say("QR-код не найден"),
+        }
+    }
+
+    // ------------------------------------------------------------------------------------ the lock of the phone
+
+    /// Where the code of the phone is kept, or would be. Without a connection the only pair tells it.
+    fn code_file(&self) -> Option<PathBuf> {
+        self.code_file.clone().or_else(|| match crate::paths::pair_files().as_slice() {
+            [pair] => Some(pair.with_extension("code")),
+            _ => None,
+        })
+    }
+
+    /// Whether the program may type the code.
+    fn coded(&self) -> bool {
+        self.config.flag("unlock") && self.code_file().is_some_and(|file| file.exists())
+    }
+
+    fn show_passcode(&mut self) {
+        let Some(file) = self.code_file() else { return self.say("Сначала подключите iPhone") };
+        self.input.up();
+        self.end_pick();
+        self.search = None;
+        self.card = Some(Card::Passcode {
+            typed: Code::default(), saved: file.exists(), on: self.coded(), wait: self.config.flag("only_pressed"),
+        });
+        self.caret = (Instant::now(), true);
+        to_front(self.main);
+    }
+
+    /// Saves what was typed. With nothing typed it turns the saved code on or off.
+    fn save_code(&mut self) {
+        let Some(Card::Passcode { typed, saved, on, .. }) = self.card.clone() else { return };
+        if typed.count() == 0 && !saved {
+            return self.say("Введите код-пароль iPhone");
+        }
+        if typed.count() > 0 {
+            if !typed.complete() {
+                return self.say("В коде не меньше 4 знаков");
+            }
+            if !self.code_file().is_some_and(|file| code::save(&file, &typed)) {
+                return self.say("Не удалось сохранить код");
+            }
+        }
+        let on = typed.count() > 0 || !on;
+        self.card = None;
+        self.config.set("unlock", on);
+        self.config.set("unlock_failed", 0);
+        self.guard.tried = false;
+        self.say(match () {
+            _ if !on => "Автоввод выключен",
+            // Only while it is connected it could have told.
+            _ if self.controls() && self.guard.locked.is_none() => "iPhone не сообщает о блокировке, автоввод не сработает",
+            _ => "Автоввод включён",
+        });
+        self.guard.at = None;
+        self.plan_unlock();
+        self.await_button();
+    }
+
+    fn forget_code(&mut self) {
+        self.card = None;
+        self.config.set("unlock", false);
+        self.guard.at = None;
+        self.await_button();
+        let done = self.code_file().is_none_or(|file| code::forget(&file));
+        self.say(if done { "Код удалён" } else { "Не удалось удалить код" });
+    }
+
+    fn on_locked(&mut self, locked: Option<bool>) {
+        let guard = &mut self.guard;
+        (guard.locked, guard.at, guard.lit, self.dirty) = (locked, None, false, true);
+        match locked {
+            Some(true) => {
+                guard.pressed = None;
+                if std::mem::take(&mut guard.wanted) {
+                    guard.at = Some(Instant::now() + LOCKED_FOR);
+                } else {
+                    self.plan_unlock();
+                }
+            }
+            Some(false) => {
+                (guard.tried, guard.pressed, guard.wanted) = (false, None, false);
+                guard.together &= guard.away;
+            }
+            None => {}
+        }
+        self.await_button();
+    }
+
+    /// The first press locks the phone, and with the setting nothing happens until the next one leads back in. Typing the code
+    /// lights the screen by itself: if the press went to the phone as well, both would get in each other's way. False when
+    /// the phone must not get it.
+    fn lock_button(&mut self) -> bool {
+        let recent = |t: Option<Instant>, limit: Duration| t.is_some_and(|t| t.elapsed() < limit);
+        if !self.coded() {
+            return true;
+        }
+        if recent(self.guard.typing, TYPING) {
+            return false;
+        }
+        if self.guard.locked == Some(true) {
+            (self.guard.tried, self.guard.at) = (false, Some(Instant::now()));
+            return false;
+        }
+        if recent(self.guard.pressed, AGAIN) {
+            // The phone has not told yet that it is locked.
+            self.guard.wanted = true;
+            return false;
+        }
+        self.guard.pressed = Some(Instant::now());
+        true
+    }
+
+    /// A click there lights the dark phone.
+    fn lights(&self, pos: (f32, f32)) -> bool {
+        matches!(self.state, State::Video | State::Locked) && self.session.as_ref().is_some_and(Session::live)
+            && self.search.is_none() && self.pick.is_none() && self.screen_rect().contains(pos) && !self.on_bar(pos)
+    }
+
+    /// iOS takes no touch while its screen is dark. With the code saved the click also leads back in, like the button.
+    fn light_up(&mut self) {
+        if self.guard.locked != Some(true) || !self.coded() {
+            self.send(Command::Button(Button::Home, Way::Click));
+        } else if self.guard.typing.is_none_or(|t| t.elapsed() > TYPING) {
+            (self.guard.tried, self.guard.at) = (false, Some(Instant::now()));
+        }
+    }
+
+    /// The side button of the phone itself or a tap has lit it while it was locked.
+    fn on_pressed(&mut self) {
+        if self.guard.locked == Some(true) && self.guard.at.is_none() && self.coded() {
+            (self.guard.tried, self.guard.at) = (false, Some(Instant::now()));
+            self.guard.lit = true;
+        }
+    }
+
+    /// Whether the phone has to tell when its side button is pressed.
+    fn await_button(&self) {
+        let wanted = self.guard.locked == Some(true) && (self.waits() || self.guard.tried) && self.coded();
+        if let Some(session) = &self.session {
+            session.await_button(wanted);
+        }
+    }
+
+    /// Whether the phone stays dark until somebody presses a button or taps it. What was locked together with Windows
+    /// opens together with it.
+    fn waits(&self) -> bool {
+        self.config.flag("only_pressed") && !self.guard.together
+    }
+
+    /// Once for every lock.
+    fn plan_unlock(&mut self) {
+        if self.guard.locked == Some(true) && !self.guard.tried && !self.waits() && self.coded() {
+            self.guard.at = Some(Instant::now() + LOCKED_FOR);
+        }
+    }
+
+    /// While nobody could see it, the phone stays locked: it is unlocked as soon as the window or Windows is back.
+    fn watch_lock(&mut self, now: Instant) {
+        if self.guard.at.is_some_and(|t| now >= t) && !self.guard.away && !self.busy
+            && !matches!(self.card, Some(Card::Passcode { .. }))
+            && (self.guard.together || !unsafe { IsIconic(self.main) }.as_bool())
+            && self.session.as_ref().is_some_and(Session::live)
+        {
+            self.enter_code();
+        }
+    }
+
+    fn enter_code(&mut self) {
+        (self.guard.at, self.guard.tried) = (None, true);
+        if self.guard.typing.is_some_and(|t| t.elapsed() < TYPING) {
+            return;
+        }
+        match self.code_file().and_then(|file| code::load(&file)) {
+            Some(code) => {
+                let (home, lit) = (self.phone().home, std::mem::take(&mut self.guard.lit));
+                self.guard.typing = Some(Instant::now());
+                self.send(Command::Unlock { code, home, lit });
+            }
+            None => {
+                self.config.set("unlock", false);
+                self.say("Код не читается. Введите его заново");
+            }
+        }
+    }
+
+    fn on_entered(&mut self, opened: Option<bool>) {
+        self.guard.typing = None;
+        match opened {
+            Some(true) => {
+                self.config.set("unlock_failed", 0);
+                // Windows was locked just while the code was being typed.
+                if self.guard.away && self.config.flag("lock_with") {
+                    self.guard.together = true;
+                    self.send(Command::Button(Button::Lock, Way::Click));
+                }
+            }
+            Some(false) => {
+                let wrong = self.config.number("unlock_failed") + 1.0;
+                self.config.set("unlock_failed", wrong);
+                if wrong >= WRONG {
+                    self.config.set("unlock", false);
+                    self.say("Код не подошёл, автоввод выключен");
+                } else {
+                    self.say("iPhone не разблокировался. Проверьте код");
+                }
+            }
+            None => self.say("Не удалось ввести код"),
+        }
+        self.await_button();
+    }
+
+    /// The phone follows, when the user wants that. If it is locked already, the key would only wake it.
+    fn on_windows_lock(&mut self, locked: bool) {
+        self.guard.away = locked;
+        let open = self.guard.locked.map_or(self.state == State::Video, |locked| !locked);
+        if locked && open && self.config.flag("lock_with") && self.session.as_ref().is_some_and(Session::live) {
+            log!("lock", "together with Windows");
+            self.guard.together = true;
+            self.send(Command::Button(Button::Lock, Way::Click));
+        }
+    }
+
     fn toggle_search(&mut self) {
         self.end_pick();
+        self.card = None;
         if self.search.take().is_some() {
             return;
         }
@@ -3475,7 +3872,7 @@ impl App {
     // -------------------------------------------------------------------------------------- menu and tips
 
     fn open_menu(&mut self, at: (i32, i32), right: bool) {
-        self.tip = None;
+        (self.tip, self.card) = (None, None);
         let key = |name: &str| shortcuts::first(&self.config, name);
         let on = |name: &str| self.config.flag(name);
         let mut m = Vec::new();
@@ -3491,21 +3888,19 @@ impl App {
                 let text = if self.recording.is_some() { "Остановить и сохранить запись" } else { "Записать экран" };
                 m.push(Item::new(text, Act::Record).enabled(!self.saving).keys(key("record")));
                 m.push(Item::new("Скопировать текст", Act::Words).keys(key("words")));
+                m.push(Item::new("Сканировать QR-код", Act::Scan).keys(key("scan")));
             }
             m.push(Item::line());
         } else if self.retry.is_none() {
             m.push(Item::new("Подключить iPhone по Wi-Fi", Act::Connect).enabled(!self.start_next));
         }
         if !live {
-            m.push(Item::new("Создать пару с iPhone…", Act::Pair));
+            m.push(Item::new("Создать пару с iPhone", Act::Pair));
         }
-        m.push(Item::new("Сбросить пару…", Act::ResetPair).enabled(!crate::paths::pair_files().is_empty()));
-        m.push(Item::new("Увеличить", Act::ZoomIn).enabled(!self.full).keys(key("zoom-in")));
-        m.push(Item::new("Уменьшить", Act::ZoomOut).enabled(!self.full).keys(key("zoom-out")));
-        m.push(Item::new("Обычный размер", Act::ZoomUsual).enabled(!self.full).keys(key("zoom")));
-        let text = if self.full { "Выйти из полного экрана" } else { "Во весь экран" };
-        m.push(Item::new(text, Act::Full).keys(key("full")));
-        m.push(Item::new("Поверх всех окон", Act::Pin).checked(on("on_top")));
+        let paired = !crate::paths::pair_files().is_empty();
+        m.push(Item::new("Сбросить пару", Act::ResetPair).enabled(paired));
+        m.push(Item::new("Автоввод код-пароля", Act::Passcode).keys(key("passcode")).checked(self.coded()).enabled(paired));
+        m.push(Item::new("Блокировать вместе с Windows", Act::LockWith).checked(on("lock_with")));
         // The one in use is marked, also when it was taken from Windows.
         m.push(Item::more("Язык", [("ru", "Русский"), ("en", "English")].map(|(value, name)| {
             Item::new(name, Act::Language(value)).checked(lang::current() == value)
@@ -3520,8 +3915,8 @@ impl App {
         }
         m.push(Item::line());
         m.push(Item::new("Проверить обновления", Act::LookForUpdate));
-        m.push(Item::new("Удалить программу…", Act::Remove));
-        m.push(Item::new("Выйти", Act::Close).keys(key("quit")));
+        m.push(Item::new("Удалить программу", Act::Remove));
+        m.push(Item::new("Закрыть программу", Act::Close).keys(key("quit")));
         let area = monitor_of((at.0 as f32, at.1 as f32), true).unwrap_or_default().1;
         self.menu = Menu::open(&self.kit, self.main, self.scale, area, at, right, m).ok();
         self.menu_pressed = false;
@@ -3614,6 +4009,11 @@ impl App {
             self.look_at_board();
         }
         self.go_on_pasting();
+        self.watch_lock(now);
+        if matches!(self.card, Some(Card::Passcode { .. })) && self.active {
+            let on = now.duration_since(self.caret.0).as_millis() / BLINK % 2 == 0;
+            self.dirty |= std::mem::replace(&mut self.caret.1, on) != on;
+        }
         // The phone lifts a photo after half a second.
         if self.press == Press::Touch && self.before.is_none() && self.input.start().is_some_and(|(_, still)| still)
             && now.duration_since(self.touched).as_millis() > 220
@@ -3686,7 +4086,8 @@ impl App {
         } else {
             self.body_rect().united(&self.bar_rect()).contains(pos) && (mine || self.bar_goal > 0.0)
         };
-        let busy = !matches!(self.press, Press::None | Press::Touch) || self.menu.is_some() || self.search.is_some();
+        let busy = !matches!(self.press, Press::None | Press::Touch) || self.menu.is_some() || self.search.is_some()
+            || self.card.is_some();
         show |= now < self.bar_until || busy || self.question.is_some()
             || matches!(self.state, State::Waiting | State::Failed | State::Pairing);
         if self.full && self.press == Press::None && mine {
@@ -3770,6 +4171,12 @@ impl App {
                 self.go_on_holding();
                 if self.covered {
                     self.look_for_cover();
+                }
+                DONE
+            }
+            WM_WTSSESSION_CHANGE => {
+                if matches!(w.0 as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) {
+                    self.on_windows_lock(w.0 as u32 == WTS_SESSION_LOCK);
                 }
                 DONE
             }
@@ -3882,7 +4289,13 @@ impl App {
                 }
             }
             WM_CHAR => {
-                if let Some(search) = &mut self.search {
+                if let Some(card) = self.card.as_mut().filter(|_| self.question.is_none()) {
+                    let known = char::from_u32(w.0 as u32).is_none_or(|letter| card.letter(letter));
+                    (self.caret, self.dirty) = ((Instant::now(), true), true);
+                    if !known {
+                        self.say("Буквы в коде латинские: переключите раскладку");
+                    }
+                } else if let Some(search) = &mut self.search {
                     search.letter(&self.shelf, w.0 as u16);
                     self.want_icons();
                     self.dirty = true;
