@@ -32,6 +32,13 @@ pub fn soft(x: f32) -> f32 {
     1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(4)
 }
 
+/// Gathers speed, and slows down for a long time: like something heavy on a spring that does not swing.
+pub fn heavy(x: f32) -> f32 {
+    const PULL: f32 = 8.0;
+    let way = |x: f32| 1.0 - (1.0 + PULL * x) * (-PULL * x).exp();
+    way(x.clamp(0.0, 1.0)) / way(1.0)
+}
+
 /// A little too far, and back.
 pub fn spring(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0) - 1.0;
@@ -174,4 +181,5 @@ impl<K: Copy + PartialEq> Heat<K> {
         found.map_or(Touch::default(), |(_, light, depth)| Touch { over: light.value(), press: depth.value() })
     }
 }
+
 

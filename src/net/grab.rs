@@ -15,7 +15,8 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use super::clipboard::{Clipboard, inline};
 use super::core::{Service, dict, text};
 use super::phone::Wire;
-use super::{Fail, Res, within};
+use super::session::Event;
+use super::{Fail, Res, names, within};
 
 const SERVICE: &str = "com.apple.coredevice.pasteboardservice";
 
@@ -36,6 +37,8 @@ pub(super) const KINDS: [(&str, &str); 36] = [
 ];
 const FILMS: [&str; 3] = ["mp4", "mov", "m4v"];
 const MOST: usize = 100;
+/// From this size on the user wants to know how far it is.
+const LARGE: usize = 2 << 20;
 /// A long film takes its time, in seconds.
 const LONG: f64 = 600.0;
 
@@ -129,11 +132,20 @@ pub(super) fn kinds(item: &PasteboardItem) -> Vec<&str> {
     item.types.iter().map(String::as_str).chain(more).collect()
 }
 
-/// A free name such as "iPhone 2026-12-23 05.20.11.jpg". Nothing in it comes from the phone.
+/// A free name such as "iPhone 2026-12-23 05.20.11.jpg", as long as nobody knows a better one.
 pub fn name(folder: &Path, ending: &str) -> PathBuf {
     let t = unsafe { GetLocalTime() };
     let stem = format!("iPhone {:04}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     free(folder, &stem, ending)
+}
+
+fn resolve(index: usize, kind: &str) -> XPCObject {
+    dict([
+        ("command", text("RESOLVE")),
+        ("pasteboardName", text(GENERAL_PASTEBOARD)),
+        ("itemIndex", XPCObject::Int64(index as i64)),
+        ("type", text(kind)),
+    ])
 }
 
 /// The first name that is not taken yet.
@@ -173,9 +185,70 @@ impl Clipboard {
         }
     }
 
-    /// Fetches everything that was copied into this folder. A film that is not ready yet is asked for again until the
-    /// patience is over.
-    pub async fn save(&self, (mut client, mut snapshot): Copied, folder: &Path, patience: Duration) -> Res<Vec<PathBuf>> {
+    /// Fetches everything that was copied into this folder, and calls it as the phone does. A film that is not ready yet
+    /// is asked for again until the patience is over.
+    pub async fn save(&self, copied: Copied, folder: &Path, patience: Duration) -> Res<Vec<PathBuf>> {
+        // Both at once, because Photos may drop a film that is not taken soon.
+        let change = copied.1.change_count;
+        let (files, names) = tokio::join!(self.contents(copied, folder, patience), self.names(change));
+        let names = names.unwrap_or_else(|fail| {
+            crate::log!("grab", "no names: {}", fail.short());
+            Vec::new()
+        });
+        Ok(files?.into_iter().map(|(place, path)| {
+            let ending = path.extension().unwrap_or_default().to_string_lossy().into_owned();
+            let better = names.get(place).and_then(Option::as_ref).and_then(|name| names::clean(name, &ending));
+            let better = better.map(|stem| free(folder, &stem, &ending)).filter(|better| std::fs::rename(&path, better).is_ok());
+            better.unwrap_or(path)
+        }).collect())
+    }
+
+    /// What the phone calls the copied things, as far as it says so. On a connection of its own, so that a late answer
+    /// is never taken for a file.
+    async fn names(&self, change: Option<i64>) -> Res<Vec<Option<String>>> {
+        let mut service = within(3.0, Service::open(&self.phone, SERVICE)).await?;
+        let policy = dict([("allPromised", dict([]))]);
+        let list = dict([("command", text("PULL")), ("pasteboardName", text(GENERAL_PASTEBOARD)), ("dataPolicy", policy)]);
+        let list = within(3.0, service.plain(list)).await?;
+        let (items, now) = names::items(&list);
+        // Something else was copied in the meantime.
+        if now != change {
+            return Ok(Vec::new());
+        }
+        let (deadline, mut found, mut told) = (Instant::now() + Duration::from_secs(3), Vec::new(), "nothing");
+        for (index, item) in items.iter().enumerate().take(MOST) {
+            let mut name = names::field(item);
+            if name.is_some() {
+                told = "a field";
+            }
+            for kind in names::kinds(item) {
+                if name.is_some() || Instant::now() > deadline {
+                    break;
+                }
+                let here = item.as_dictionary().and_then(|item| item.get("data")?.as_dictionary()?.get(kind));
+                name = here.and_then(content).and_then(|data| names::written(kind, data));
+                if name.is_none() {
+                    match within(2.0, service.plain(resolve(index, kind))).await {
+                        Ok(reply) => name = content(&reply).and_then(|data| names::written(kind, data)),
+                        // The next answer could belong to this question.
+                        Err(_) => return Ok(found),
+                    }
+                }
+                if name.is_some() {
+                    told = kind;
+                }
+            }
+            found.push(name);
+        }
+        crate::log!("grab", "names: {} of {}, told by {told}", found.iter().flatten().count(), items.len());
+        // How this phone describes a file, without the name and the contents.
+        if let Some(item) = items.first().filter(|_| told == "nothing") {
+            crate::log!("grab", "the copied thing: {}", outline(item));
+        }
+        Ok(found)
+    }
+
+    async fn contents(&self, (mut client, mut snapshot): Copied, folder: &Path, patience: Duration) -> Res<Vec<(usize, PathBuf)>> {
         std::fs::create_dir_all(folder)?;
         let deadline = Instant::now() + patience;
         let (mut files, count) = (Vec::new(), snapshot.items.len());
@@ -183,8 +256,8 @@ impl Clipboard {
             let mut first = true;
             loop {
                 let item = &snapshot.items[place];
-                if let Some(path) = self.save_one(&mut client, item, folder, first).await? {
-                    files.push(path);
+                if let Some(path) = self.save_one(&mut client, item, folder, first, (place, count.min(MOST))).await? {
+                    files.push((place, path));
                     break;
                 }
                 if !is_film(item) || Instant::now() >= deadline {
@@ -205,8 +278,8 @@ impl Clipboard {
         Ok(files)
     }
 
-    async fn save_one(&self, client: &mut PasteboardServiceClient<Wire>, item: &PasteboardItem, folder: &Path, tell: bool)
-        -> Res<Option<PathBuf>> {
+    async fn save_one(&self, client: &mut PasteboardServiceClient<Wire>, item: &PasteboardItem, folder: &Path, tell: bool,
+        turn: (usize, usize)) -> Res<Option<PathBuf>> {
         let forms = forms(&kinds(item));
         if forms.is_empty() {
             crate::log!("grab", "unknown kinds: {}", kinds(item).join(" "));
@@ -230,7 +303,7 @@ impl Clipboard {
                 crate::log!("grab", "{kind}: {}", outline(&reply));
             }
             if announced(&reply).is_some()
-                && let Some(path) = self.save_stream(item.index, kind, ending, folder).await?
+                && let Some(path) = self.save_stream(item.index, kind, ending, folder, turn).await?
             {
                 return Ok(Some(path));
             }
@@ -253,16 +326,22 @@ impl Clipboard {
         }
     }
 
+    /// Tells how much is there: this one is the first of `count` or a later one, and so much of it has come.
+    pub(super) fn tell(&self, (place, count): (usize, usize), done: usize, size: usize) {
+        if size >= LARGE {
+            let share = (place as f64 + (done as f64 / size as f64).min(1.0)) / count.max(1) as f64;
+            // The last step is only done when the phone has answered.
+            let percent = ((share * 100.0) as u32).min(99);
+            if self.percent.swap(percent, Relaxed) != percent {
+                (self.events)(Event::Share(percent));
+            }
+        }
+    }
+
     /// Asks once more on a connection of its own, where the stream with the file can be read.
-    async fn save_stream(&self, index: usize, kind: &str, ending: &str, folder: &Path) -> Res<Option<PathBuf>> {
+    async fn save_stream(&self, index: usize, kind: &str, ending: &str, folder: &Path, turn: (usize, usize)) -> Res<Option<PathBuf>> {
         let mut service = within(6.0, Service::open(&self.phone, SERVICE)).await?;
-        let request = dict([
-            ("command", text("RESOLVE")),
-            ("pasteboardName", text(GENERAL_PASTEBOARD)),
-            ("itemIndex", XPCObject::Int64(index as i64)),
-            ("type", text(kind)),
-        ]);
-        let reply = within(LONG, service.plain(request)).await?;
+        let reply = within(LONG, service.plain(resolve(index, kind))).await?;
         let Some(size) = announced(&reply) else { return Ok(None) };
         let path = name(folder, ending);
         // A file that is not complete must not look like a film.
@@ -271,6 +350,7 @@ impl Clipboard {
         let mut written = 0;
         within(LONG, service.file(size, |chunk| {
             written += chunk.len();
+            self.tell(turn, written, size);
             file.write_all(chunk)
         })).await?;
         drop(file);

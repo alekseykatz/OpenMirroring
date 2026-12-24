@@ -2,9 +2,13 @@
 use std::path::PathBuf;
 
 /// The settings, the log, the pair and the developer image: %LOCALAPPDATA%\OpenMirroring.
+pub fn place() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("OpenMirroring")
+}
+
+/// The same folder, which is made when it is missing.
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let path = base.join("OpenMirroring");
+    let path = place();
     let _ = std::fs::create_dir_all(&path);
     path
 }

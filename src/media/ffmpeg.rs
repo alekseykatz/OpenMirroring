@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_SHADER_RESOURCE, ID3D11Device};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -69,6 +69,10 @@ const COLOUR_RANGE: usize = 156;
 const HW_DEVICE: usize = 560;
 // The place of the pointer to the D3D11 device in AVHWDeviceContext.
 const HW_CONTEXT: usize = 16;
+// The place of the additional uses of the pictures in AVD3D11VADeviceContext, after seven pointers.
+const HW_USES: usize = 56;
+/// So many pictures more than the decoder needs itself may be lent at the same time.
+pub const LENT: usize = 5;
 
 macro_rules! functions {
     ($($library:ident { $($name:ident($($arg:ty),*) $(-> $result:ty)?;)* })*) => {
@@ -96,6 +100,7 @@ functions! {
         av_opt_set(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
         av_frame_alloc() -> *mut Frame;
         av_frame_free(*mut *mut Frame);
+        av_frame_move_ref(*mut Frame, *mut Frame);
         av_buffer_ref(*const BufferRef) -> *mut BufferRef;
         av_buffer_unref(*mut *mut BufferRef);
         av_hwdevice_ctx_alloc(c_int) -> *mut BufferRef;
@@ -173,6 +178,30 @@ fn load() -> std::io::Result<Option<Api>> {
     Ok(api)
 }
 
+/// A decoded picture. The decoder does not use its memory again before this is gone.
+pub struct Held {
+    api: &'static Api,
+    frame: *mut Frame,
+}
+
+// The counters in it are made for several threads, and nobody changes the picture.
+unsafe impl Send for Held {}
+unsafe impl Sync for Held {}
+
+impl std::ops::Deref for Held {
+    type Target = Frame;
+
+    fn deref(&self) -> &Frame {
+        unsafe { &*self.frame }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        unsafe { (self.api.av_frame_free)(&mut self.frame) };
+    }
+}
+
 pub struct Decoder {
     api: &'static Api,
     context: *mut c_void,
@@ -184,10 +213,13 @@ pub struct Decoder {
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-    /// With a device the graphics card decodes, else the processor.
-    pub fn hevc(description: &[u8], device: Option<&ID3D11Device>) -> Result<Self, c_int> {
+    /// With a device the graphics card decodes, else the processor. The pictures of the card can be read where they
+    /// are when it says so.
+    pub fn hevc(description: &[u8], device: Option<(&ID3D11Device, bool)>) -> Result<Self, c_int> {
         let threads = if device.is_some() { c"1" } else { c"4" };
-        let options = [(c"flags", c"low_delay"), (c"threads", threads), (c"thread_type", c"slice")];
+        // Enough for all that are lent, and one more that is on its way.
+        let more = if device.is_some_and(|(_, lend)| lend) { c"6" } else { c"-1" };
+        let options = [(c"flags", c"low_delay"), (c"threads", threads), (c"thread_type", c"slice"), (c"extra_hw_frames", more)];
         Self::new(c"hevc", &options, description, device)
     }
 
@@ -196,7 +228,7 @@ impl Decoder {
         Self::new(c"aac", &[(c"ar", c"48000")], &[0xF8, 0xE6, 0x50, 0x00], None)
     }
 
-    fn new(name: &CStr, options: &[(&CStr, &CStr)], description: &[u8], device: Option<&ID3D11Device>)
+    fn new(name: &CStr, options: &[(&CStr, &CStr)], description: &[u8], device: Option<(&ID3D11Device, bool)>)
         -> Result<Self, c_int> {
         let api = api().ok_or(-1)?;
         let check = |code: c_int| if code < 0 { Err(code) } else { Ok(()) };
@@ -230,7 +262,7 @@ impl Decoder {
             for (key, value) in options {
                 check((api.av_opt_set)(new.context, key.as_ptr(), value.as_ptr(), 0))?;
             }
-            if let Some(device) = device {
+            if let Some((device, lend)) = device {
                 let mut shared = (api.av_hwdevice_ctx_alloc)(D3D11VA);
                 if shared.is_null() {
                     return Err(-12);
@@ -238,6 +270,9 @@ impl Decoder {
                 let place = *((*shared).data.add(HW_CONTEXT) as *const *mut *mut c_void);
                 // FFmpeg releases the device at the end.
                 *place = device.clone().into_raw();
+                if lend {
+                    *(place as *mut u8).add(HW_USES).cast::<u32>() = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                }
                 let code = (api.av_hwdevice_ctx_init)(shared);
                 if code >= 0 {
                     *(new.context.add(HW_DEVICE) as *mut *mut BufferRef) = (api.av_buffer_ref)(shared);
@@ -252,6 +287,10 @@ impl Decoder {
 
     /// Decodes one packet and hands over what comes out of it.
     pub fn decode(&mut self, data: &[u8], mut each: impl FnMut(&Frame)) -> Result<(), c_int> {
+        self.run(data, |frame| each(unsafe { &*frame }))
+    }
+
+    fn run(&mut self, data: &[u8], mut each: impl FnMut(*mut Frame)) -> Result<(), c_int> {
         let api = self.api;
         unsafe {
             let code = (api.av_new_packet)(self.packet, data.len() as c_int);
@@ -268,10 +307,22 @@ impl Decoder {
                 match (api.avcodec_receive_frame)(self.context, self.frame) {
                     AGAIN => return Ok(()),
                     code if code < 0 => return Err(code),
-                    _ => each(&*self.frame),
+                    _ => each(self.frame),
                 }
             }
         }
+    }
+
+    /// The same, and every picture stays for as long as it is held.
+    pub fn hold(&mut self, data: &[u8], mut each: impl FnMut(Held)) -> Result<(), c_int> {
+        let api = self.api;
+        self.run(data, |frame| unsafe {
+            let new = (api.av_frame_alloc)();
+            if !new.is_null() {
+                (api.av_frame_move_ref)(new, frame);
+                each(Held { api, frame: new });
+            }
+        })
     }
 
     /// Forgets the pictures before.

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.1"></a>
+  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.2"></a>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@
 
 ### screen and sound
 
-- a window in the shape of an iphone, pull its edge to resize it
+- a window in the shape of your iphone model, pull its edge to resize it
 - full screen and always on top
 - video is decoded by the graphics card, or by the processor if the card can't
 - the iphone's own screen can go dark while you use it from the pc
@@ -41,7 +41,7 @@
 ### mouse and keyboard
 
 - tap and swipe with the left button, scroll with the wheel, zoom with ctrl + wheel
-- the buttons on the frame work too: volume, lock and silent mode
+- the buttons on the frame work too: volume, lock, silent mode or the action button
 - type on the iphone from your pc, the language follows windows
 - press f4, type a name and the app opens on the iphone
 
@@ -50,7 +50,7 @@
 - text and pictures are copied both ways by themselves
 - what a password manager marks as private stays on the pc
 - drop files onto the window to paste them on the iphone, up to 200 mb at once
-- drag a photo or a file out of the window to save it on the pc
+- drag a photo or a file out of the window onto the desktop or into an open folder
 
 ### screenshots and recording
 
@@ -62,7 +62,7 @@
 
 - light and dark theme, follows windows
 - english and russian
-- one exe with everything inside, nothing to install
+- one exe with everything inside, nothing to install, new versions are put in with one click
 
 the full list by version is in [releases](../../releases).
 
@@ -83,10 +83,10 @@ the full list by version is in [releases](../../releases).
 | what | where |
 | --- | --- |
 | the iphone's screen and sound | go straight to your pc over wi-fi, no cloud |
-| screen recordings | on your pc, in pictures → openmirroring |
+| screen recordings | on your pc, in videos → openmirroring |
 | settings, log and pairing keys | on your pc, in `%LOCALAPPDATA%\OpenMirroring` |
 
-the app collects nothing and has no server of its own. it needs the internet only to prepare the iphone: it downloads apple's developer disk image [from github](https://github.com/doronz88/DeveloperDiskImage) and gets a signature for it from apple.
+the app collects nothing and has no server of its own. it needs the internet only for two things: to prepare the iphone it downloads apple's developer disk image [from github](https://github.com/doronz88/DeveloperDiskImage) and gets a signature for it from apple, and once a day it asks github whether there is a newer version. it tells nothing about you or your iphone there. to turn the daily check off, set "updates": false in `%LOCALAPPDATA%\OpenMirroring\viewer.json`.
 
 never send anyone the `phone` folder: it holds the key to your iphone.
 
@@ -102,7 +102,7 @@ you need windows 10 or 11 x64, an iphone with ios 27 or later and a wi-fi networ
 
 you pair once, after that the iphone connects by itself. if windows firewall asks, allow network access.
 
-windows may warn about an unknown publisher because the file has no paid signature. its sha-256 is in `SHA256SUMS.txt` next to it. to uninstall, delete the exe and the `%LOCALAPPDATA%\OpenMirroring` folder.
+windows may warn about an unknown publisher because the file has no paid signature. its sha-256 is in `SHA256SUMS.txt` next to it. to uninstall, choose "remove the app…" in the right-click menu: it deletes itself, your pairing, settings and shortcuts, your recordings stay.
 
 ## shortcuts
 
@@ -131,7 +131,7 @@ windows may warn about an unknown publisher because the file has no paid signatu
 | wake and swipe up the lock screen (you enter the passcode) | <kbd>Ctrl</kbd> + <kbd>U</kbd> | `unlock` |
 | dim the iphone's own screen | <kbd>Ctrl</kbd> + <kbd>D</kbd> | `dim` |
 | iphone volume up, down | <kbd>Ctrl</kbd> + <kbd>]</kbd>, <kbd>Ctrl</kbd> + <kbd>[</kbd> | `volume-up`, `volume-down` |
-| iphone silent mode | <kbd>Ctrl</kbd> + <kbd>\\</kbd> | `mute` |
+| mute the iphone | <kbd>Ctrl</kbd> + <kbd>\\</kbd> | `mute` |
 | sound on the computer on, off | <kbd>Ctrl</kbd> + <kbd>M</kbd> | `sound` |
 | copy from the iphone | <kbd>Ctrl</kbd> + <kbd>C</kbd> | `copy` |
 | paste from the computer | <kbd>Ctrl</kbd> + <kbd>V</kbd> | `paste` |

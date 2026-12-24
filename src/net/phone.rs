@@ -1,6 +1,7 @@
 //! The encrypted tunnel to the iPhone and its services.
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::os::windows::io::AsRawSocket;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -15,6 +16,7 @@ use idevice::{ReadWrite, RsdService};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
+use windows::Win32::Networking::WinSock::{SOCKET, WSAIoctl};
 
 use super::find::{Found, Search};
 use super::pair::{NAME, Pair};
@@ -37,6 +39,8 @@ pub struct Phone {
     offered: Arc<RwLock<Offered>>,
     /// The tunnel lives only as long as the connection that opened it.
     _control: Arc<Mutex<Control>>,
+    /// Where it was opened, and with which keys.
+    door: Arc<(SocketAddr, RpPairingFile)>,
 }
 
 /// How long to go on when the phone was there but has refused, and how much longer when it was not even found.
@@ -58,7 +62,7 @@ pub async fn connect(pairs: &[Pair]) -> Res<(Phone, usize)> {
 
 struct Doors<'a> {
     pairs: &'a [Pair],
-    /// One attempt at a time: a second tunnel would end the first.
+    /// One attempt at a time, or there would be two tunnels.
     alone: Mutex<()>,
     refusal: std::sync::Mutex<Option<Fail>>,
 }
@@ -128,6 +132,17 @@ pub fn belongs(found: &Found, pair: &Pair) -> bool {
     PeerDevice::validate_auth_tag(&pair.irk, &found.identifier, &found.tag)
 }
 
+/// Windows confirms only every second packet, or a lone one after some 40 ms. The phone may wait for that with the next
+/// part of a picture, so here every packet is confirmed at once. Without it everything works as before.
+fn confirm_at_once(stream: &TcpStream) -> bool {
+    const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x98000017;
+    let (each, mut size) = (1u32, 0);
+    unsafe {
+        WSAIoctl(SOCKET(stream.as_raw_socket() as usize), SIO_TCP_SET_ACK_FREQUENCY, Some(&raw const each as *const _),
+            size_of::<u32>() as u32, None, 0, &mut size, None, None) == 0
+    }
+}
+
 async fn open(stream: TcpStream, address: SocketAddr, keys: &RpPairingFile) -> Res<Phone> {
     stream.set_nodelay(true)?;
     let mut control = RemotePairingClient::new(RpPairingSocket::new(stream), NAME);
@@ -145,6 +160,9 @@ async fn open(stream: TcpStream, address: SocketAddr, keys: &RpPairingFile) -> R
         (Err(error), _) => return Err(error.into()),
     };
     stream.set_nodelay(true)?;
+    if !confirm_at_once(&stream) {
+        crate::log!("net", "packets are confirmed in the usual way");
+    }
     let tunnel = connect_tls_psk_tunnel_native(stream, control.encryption_key()).await?;
     let bad = |_| Fail::Link(-995, "unexpected tunnel address".into());
     let ours = tunnel.info.client_address.parse().map_err(bad)?;
@@ -157,6 +175,7 @@ async fn open(stream: TcpStream, address: SocketAddr, keys: &RpPairingFile) -> R
         rsd_port,
         offered: Arc::default(),
         _control: Arc::new(Mutex::new(control)),
+        door: Arc::new((address, keys.clone())),
     };
     phone.refresh().await?;
     Ok(phone)
@@ -166,6 +185,15 @@ impl Phone {
     pub async fn handshake(&self) -> Res<RsdHandshake> {
         let stream = self.adapter.clone().connect(self.rsd_port).await?;
         Ok(RsdHandshake::new(stream).await?)
+    }
+
+    /// Opens one more tunnel to the same phone. This one stays as it is.
+    pub fn again(&self) -> Pin<Box<dyn Future<Output = Res<Phone>> + Send>> {
+        let door = self.door.clone();
+        Box::pin(async move {
+            let stream = within(3.0, async { Ok(TcpStream::connect(door.0).await?) }).await?;
+            within(12.0, open(stream, door.0, &door.1)).await
+        })
     }
 
     /// Asks which services there are. The developer image adds some.

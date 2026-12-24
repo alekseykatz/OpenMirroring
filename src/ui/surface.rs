@@ -4,13 +4,14 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, 
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, ID2D1Bitmap1,
 };
+use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionAnimation, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -27,6 +28,8 @@ pub struct Surface {
     swap: IDXGISwapChain1,
     size: (u32, u32),
     target: Option<ID2D1Bitmap1>,
+    /// The same picture for the card without Direct2D.
+    plain: Option<ID3D11RenderTargetView>,
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
     visual: IDCompositionVisual,
@@ -55,7 +58,7 @@ impl Surface {
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
             composition.Commit()?;
-            Ok(Surface { hwnd, swap, size, target: None, device: composition, _target: target, visual })
+            Ok(Surface { hwnd, swap, size, target: None, plain: None, device: composition, _target: target, visual })
         }
     }
 
@@ -84,12 +87,14 @@ impl Surface {
         }
     }
 
-    fn fill(kit: &Kit, target: &ID2D1Bitmap1, scale: f32, draw: impl FnOnce(&Painter)) -> Result<()> {
+    fn fill(kit: &Kit, target: &ID2D1Bitmap1, scale: f32, all: bool, draw: impl FnOnce(&Painter)) -> Result<()> {
         unsafe {
             kit.dc.SetTarget(target);
             kit.dc.SetDpi(96.0 * scale, 96.0 * scale);
             kit.dc.BeginDraw();
-            kit.dc.Clear(None);
+            if all {
+                kit.dc.Clear(None);
+            }
             draw(&Painter::new(kit));
             let result = kit.dc.EndDraw(None, None);
             kit.dc.SetTarget(None);
@@ -101,7 +106,7 @@ impl Surface {
     pub fn prepare(&self, kit: &Kit, scale: f32, size: (u32, u32), draw: impl FnOnce(&Painter)) -> Result<Next> {
         let swap = Self::chain(&kit.graphics.device.cast()?, size)?;
         let target = Self::target(kit, &swap)?;
-        Self::fill(kit, &target, scale, draw)?;
+        Self::fill(kit, &target, scale, true, draw)?;
         unsafe { swap.Present(0, DXGI_PRESENT(0)) }.ok()?;
         kit.graphics.finish();
         Ok(Next { swap, size, target })
@@ -116,7 +121,7 @@ impl Surface {
             self.visual.SetContent(&next.swap)?;
             self.device.Commit()?;
         }
-        (self.swap, self.size, self.target) = (next.swap, next.size, Some(next.target));
+        (self.swap, self.size, self.target, self.plain) = (next.swap, next.size, Some(next.target), None);
         Ok(())
     }
 
@@ -166,18 +171,60 @@ impl Surface {
 
     /// Draws the whole window, and waits for the screen when the next picture follows at once. An error means that the graphics card is gone and everything must be made anew.
     pub fn draw(&mut self, kit: &Kit, scale: f32, wait: bool, draw: impl FnOnce(&Painter)) -> Result<()> {
+        self.draw_part(kit, scale, wait, None, draw)
+    }
+
+    /// The same for a part of the window. What is beside it must have been drawn the same way twice before, because two
+    /// pictures take turns. Windows then puts only this part on the screen anew.
+    pub fn draw_part(&mut self, kit: &Kit, scale: f32, wait: bool, part: Option<RECT>, draw: impl FnOnce(&Painter)) -> Result<()> {
+        self.fill_window(kit, scale, part.is_none(), draw)?;
+        self.put(wait, part)
+    }
+
+    /// Draws a part of the window where the card puts the picture of the phone there by itself. What Direct2D has to
+    /// draw comes first.
+    pub fn draw_straight(&mut self, kit: &Kit, scale: f32, part: RECT, draw: Option<impl FnOnce(&Painter)>,
+                         straight: impl FnOnce(&ID3D11RenderTargetView) -> Result<()>) -> Result<()> {
+        match draw {
+            Some(draw) => self.fill_window(kit, scale, false, draw)?,
+            None => self.fit(kit)?,
+        }
+        if self.plain.is_none() {
+            let buffer: ID3D11Texture2D = unsafe { self.swap.GetBuffer(0)? };
+            self.plain = Some(super::shrink::target(&kit.graphics.device, &buffer)?);
+        }
+        straight(self.plain.as_ref().expect("made above"))?;
+        self.put(false, Some(part))
+    }
+
+    fn fill_window(&mut self, kit: &Kit, scale: f32, all: bool, draw: impl FnOnce(&Painter)) -> Result<()> {
+        self.fit(kit)?;
+        Self::fill(kit, self.target.as_ref().expect("made there"), scale, all, draw)
+    }
+
+    /// Brings the pictures to the size of the window.
+    fn fit(&mut self, kit: &Kit) -> Result<()> {
+        let size = Self::window(self.hwnd);
+        if size != self.size {
+            (self.target, self.plain) = (None, None);
+            unsafe { self.swap.ResizeBuffers(0, size.0, size.1, Default::default(), Default::default())? };
+            self.size = size;
+        }
+        if self.target.is_none() {
+            self.target = Some(Self::target(kit, &self.swap)?);
+        }
+        Ok(())
+    }
+
+    fn put(&self, wait: bool, part: Option<RECT>) -> Result<()> {
         unsafe {
-            let size = Self::window(self.hwnd);
-            if size != self.size {
-                self.target = None;
-                self.swap.ResizeBuffers(0, size.0, size.1, Default::default(), Default::default())?;
-                self.size = size;
+            match part {
+                Some(mut part) => {
+                    let about = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: 1, pDirtyRects: &mut part, ..Default::default() };
+                    self.swap.Present1(0, DXGI_PRESENT(0), &about).ok()?;
+                }
+                None => self.swap.Present(0, DXGI_PRESENT(0)).ok()?,
             }
-            if self.target.is_none() {
-                self.target = Some(Self::target(kit, &self.swap)?);
-            }
-            Self::fill(kit, self.target.as_ref().expect("made above"), scale, draw)?;
-            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
             // Until Windows has shown it. Present itself does not wait for a window that is behind others.
             if wait && DwmFlush().is_err() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -185,6 +232,11 @@ impl Surface {
             Ok(())
         }
     }
+}
+
+/// Waits until Windows has shown what was drawn.
+pub fn shown() {
+    let _ = unsafe { DwmFlush() };
 }
 
 /// Whether Windows shall show movements.

@@ -137,9 +137,9 @@ impl Input {
         self.touch.as_ref().map(|t| (t.start, !t.moved))
     }
 
-    /// A finger that stays at this place until the phone shows its menu, after what was sent so far has settled.
+    /// A finger that stays at this place until the phone shows its menu.
     pub fn hold(&mut self, place: (f64, f64)) {
-        self.contact(true, place, Duration::from_millis(500));
+        self.contact(true, place, Duration::ZERO);
         self.contact(false, place, Duration::from_millis(950));
     }
 
@@ -224,6 +224,11 @@ impl Input {
         self.drag((x, 0.0), (x, 0.42), 12);
     }
 
+    /// A phone with a home button has its control centre below the screen.
+    pub fn pull_up(&mut self) {
+        self.drag((0.5, 1.0), (0.5, 0.45), 12);
+    }
+
     /// From the left edge, one page back.
     pub fn back(&mut self) {
         self.drag((0.004, 0.5), (0.6, 0.5), 10);
@@ -245,6 +250,13 @@ impl Input {
         self.drag((0.5, 0.995), (0.5, 0.35), 10);
         if let Some((_, pause)) = self.out[from..].iter_mut().find(|(c, _)| matches!(c, Command::Touch { .. })).filter(|_| dark) {
             *pause = Duration::from_millis(700);
+        }
+    }
+
+    /// The same with a home button: one press lights the screen, the next one unlocks.
+    pub fn unlock_by_button(&mut self, dark: bool) {
+        for pause in [0, 700].into_iter().take(1 + dark as usize) {
+            self.out.push((Command::Button(Button::Home, Press::Click), Duration::from_millis(pause)));
         }
     }
 

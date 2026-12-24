@@ -246,26 +246,14 @@ impl Kit {
         if let Some(have) = self.shadows.borrow().get(&key) {
             return Some(have.clone());
         }
-        let core = 2 * (radius + spread) + 1;
-        let size = (core + 2 * spread) as usize;
-        let mut cover = vec![0f32; size * size];
-        let r = radius as f32;
-        for (i, v) in cover.iter_mut().enumerate() {
-            // The distance from the straight edges tells how much of the corner is left.
-            let near = |at: usize| {
-                let at = at as f32 + 0.5 - spread as f32;
-                (at.min(core as f32 - at), r)
-            };
-            let ((x, _), (y, _)) = (near(i % size), near(i / size));
-            let corner = |v: f32| ((r - v) / r.max(1.0)).max(0.0).powf(EXPONENT);
-            if x > 0.0 && y > 0.0 && corner(x) + corner(y) <= 1.0 {
-                *v = alpha as f32;
-            }
-        }
-        blur(&mut cover, size, spread as f32 / 2.6);
-        let data: Vec<u8> = cover.iter().flat_map(|v| [0, 0, 0, *v as u8]).collect();
+        let (size, data) = shade(radius as usize, spread as usize, alpha as f32);
         let bitmap = self.bitmap(size as u32, size as u32, Some(&data), false).ok()?;
-        self.shadows.borrow_mut().insert(key, bitmap.clone());
+        // While the window changes its size every picture needs another one.
+        let mut shadows = self.shadows.borrow_mut();
+        if shadows.len() > 40 {
+            shadows.clear();
+        }
+        shadows.insert(key, bitmap.clone());
         Some(bitmap)
     }
 
@@ -288,6 +276,7 @@ impl Kit {
 
     /// Makes a decoded picture ready for drawing.
     pub fn source(&self, picture: &Picture) -> Option<ID2D1ImageSource> {
+        let picture = &picture.settled(&self.graphics)?;
         let surface: IDXGISurface = (*picture.texture).cast::<IDXGISurface>().ok()?;
         unsafe {
             self.dc.CreateImageSourceFromDxgi(&[Some(surface)], colours(picture),
@@ -331,9 +320,14 @@ impl Kit {
 
     /// A rounded rectangle with the soft corners used by Apple.
     pub fn squircle(&self, r: Rect, radius: f32) -> ID2D1Geometry {
-        let radius = radius.min(r.w / 2.0).min(r.h / 2.0);
+        self.rounded(r, [radius; 4])
+    }
+
+    /// The same with a radius for each corner, from the upper left one on, clockwise.
+    pub fn rounded(&self, r: Rect, radii: [f32; 4]) -> ID2D1Geometry {
+        let [a, b, c, d] = radii.map(|radius| radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0));
         let mut path = self.path();
-        if radius <= 0.0 {
+        if a + b + c + d <= 0.0 {
             path.start(r.x, r.y).line(r.right(), r.y).line(r.right(), r.bottom()).line(r.x, r.bottom()).close();
             return path.done();
         }
@@ -342,9 +336,9 @@ impl Kit {
             let a = std::f32::consts::FRAC_PI_2 * i as f32 / STEPS as f32;
             (a.cos().max(0.0).powf(2.0 / EXPONENT), a.sin().max(0.0).powf(2.0 / EXPONENT))
         }).collect();
-        let corners = [(r.right() - radius, r.bottom() - radius, 1.0, 1.0), (r.x + radius, r.bottom() - radius, -1.0, 1.0),
-                       (r.x + radius, r.y + radius, -1.0, -1.0), (r.right() - radius, r.y + radius, 1.0, -1.0)];
-        for (n, (cx, cy, sx, sy)) in corners.into_iter().enumerate() {
+        let corners = [(r.right() - c, r.bottom() - c, 1.0, 1.0, c), (r.x + d, r.bottom() - d, -1.0, 1.0, d),
+                       (r.x + a, r.y + a, -1.0, -1.0, a), (r.right() - b, r.y + b, 1.0, -1.0, b)];
+        for (n, (cx, cy, sx, sy, radius)) in corners.into_iter().enumerate() {
             for i in 0..=STEPS {
                 let (x, y) = quarter[if n % 2 == 0 { i } else { STEPS - i }];
                 let (x, y) = (cx + sx * x * radius, cy + sy * y * radius);
@@ -384,8 +378,49 @@ pub fn colours(picture: &Picture) -> DXGI_COLOR_SPACE_TYPE {
     }
 }
 
-fn blur(plane: &mut [f32], width: usize, sigma: f32) {
-    blur_rows(plane, width, sigma);
+/// The shadow of a rounded square, as wide as it must be to keep its corners apart. Four times the same corner, so only
+/// one of them is worked out.
+fn shade(radius: usize, spread: usize, alpha: f32) -> (usize, Vec<u8>) {
+    let core = 2 * (radius + spread) + 1;
+    let size = core + 2 * spread;
+    let half = size.div_ceil(2);
+    let sigma = spread as f32 / 2.6;
+    let reach = ((sigma * 3.0) as usize).max(1);
+    let mut kernel: Vec<f32> = (0..=2 * reach).map(|i| (-(i as f32 - reach as f32).powi(2) / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f32 = kernel.iter().sum();
+    kernel.iter_mut().for_each(|k| *k /= sum);
+    // The distance from the straight edge tells how much of the corner is left.
+    let r = radius as f32;
+    let corner: Vec<Option<f32>> = (0..half).map(|i| {
+        let at = i as f32 + 0.5 - spread as f32;
+        (at > 0.0).then(|| ((r - at) / r.max(1.0)).max(0.0).powf(EXPONENT))
+    }).collect();
+    // Beyond the outer edge there is nothing, beyond the middle the other half.
+    let mirror = |i: isize| (i >= 0).then(|| (i as usize).min(size - 1 - i as usize));
+    let add = |to: &mut [f32], from: &[f32], share: f32| to.iter_mut().zip(from).for_each(|(to, from)| *to += share * from);
+    let mut across = vec![0f32; half * half];
+    let mut line = vec![0f32; half + 2 * reach];
+    for (y, to) in across.chunks_exact_mut(half).enumerate() {
+        for (i, v) in line.iter_mut().enumerate() {
+            let x = mirror(i as isize - reach as isize).and_then(|x| corner[x]);
+            *v = if x.zip(corner[y]).is_some_and(|(x, y)| x + y <= 1.0) { alpha } else { 0.0 };
+        }
+        kernel.iter().enumerate().for_each(|(n, k)| add(to, &line[n..n + half], *k));
+    }
+    let mut quarter = vec![0f32; half * half];
+    for (y, to) in quarter.chunks_exact_mut(half).enumerate() {
+        for (n, k) in kernel.iter().enumerate() {
+            if let Some(from) = mirror((y + n) as isize - reach as isize) {
+                add(to, &across[from * half..(from + 1) * half], *k);
+            }
+        }
+    }
+    let mut data = vec![0u8; size * size * 4];
+    for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % size, i / size);
+        pixel[3] = quarter[y.min(size - 1 - y) * half + x.min(size - 1 - x)] as u8;
+    }
+    (size, data)
 }
 
 /// Gaussian blur in both directions; the edge goes on outside.
@@ -684,14 +719,36 @@ impl<'a> Painter<'a> {
         if k == 1.0 { draw() } else { self.at(x * (1.0 - k), y * (1.0 - k), (k, k), draw) }
     }
 
-    /// A picture that has its size already, turned upright and cut to the shape.
-    pub fn ready(&self, image: &ID2D1Bitmap1, rotation: i32, r: Rect, shape: Option<&ID2D1Geometry>) {
+    /// How a picture that is not turned gets into the rectangle: its size there and the way.
+    fn turned(rotation: i32, r: Rect) -> (f32, f32, Matrix3x2) {
         let (w, h) = if rotation % 180 == 0 { (r.w, r.h) } else { (r.h, r.w) };
         let (cx, cy) = r.centre();
         // Exact quarters, so that every pixel stays one.
         let (sin, cos) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][(rotation.rem_euclid(360) / 90) as usize];
         let turn = Matrix3x2 { M11: cos, M12: sin, M21: -sin, M22: cos, M31: 0.0, M32: 0.0 };
-        let place = Matrix3x2::translation(-w / 2.0, -h / 2.0) * turn * Matrix3x2::translation(cx, cy);
+        (w, h, Matrix3x2::translation(-w / 2.0, -h / 2.0) * turn * Matrix3x2::translation(cx, cy))
+    }
+
+    /// A picture in nearly the right size, while the window changes its shape.
+    pub fn fitted(&self, image: &ID2D1Bitmap1, rotation: i32, r: Rect) {
+        let (w, h, place) = Self::turned(rotation, r);
+        unsafe {
+            let mut before = Matrix3x2::identity();
+            self.dc.GetTransform(&mut before);
+            self.dc.SetTransform(&(place * before));
+            self.bitmap(image, rect(0.0, 0.0, w, h), 1.0);
+            self.dc.SetTransform(&before);
+        }
+    }
+
+    /// Nothing is left in the rectangle, which lies on whole pixels.
+    pub fn wipe(&self, r: Rect) {
+        self.clipped(r, || unsafe { self.dc.Clear(None) });
+    }
+
+    /// A picture that has its size already, turned upright and cut to the shape.
+    pub fn ready(&self, image: &ID2D1Bitmap1, rotation: i32, r: Rect, shape: Option<&ID2D1Geometry>) {
+        let (w, h, place) = Self::turned(rotation, r);
         unsafe {
             if let Some(shape) = shape {
                 let D2D_SIZE_U { width, height } = image.GetPixelSize();

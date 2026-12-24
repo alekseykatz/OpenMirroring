@@ -7,7 +7,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use idevice::lockdown::LockdownClient;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::sleep;
 
 use super::apps::{App, Apps, Ask};
@@ -21,8 +21,8 @@ use super::{Fail, Res, front, image, language, pair, phone, within};
 pub enum Event {
     /// A sentence for the waiting screen.
     Progress(&'static str),
-    /// The name of the phone, as set on the phone.
-    Device(String),
+    /// The name of the phone, as set on the phone, and its model, such as "iPhone18,1".
+    Device(String, String),
     /// The first picture is here.
     Live,
     Suspended(bool),
@@ -42,6 +42,8 @@ pub enum Event {
     Icon(String, Vec<u8>),
     /// Whether an app was opened.
     Opened(bool),
+    /// How much of the files is on its way already, in percent. Only for large ones.
+    Share(u32),
     /// Files taken from the phone, none when nothing was copied there.
     Grabbed(Vec<PathBuf>),
     /// Files are on the clipboard of the phone, or the reason why not.
@@ -192,12 +194,11 @@ impl Work {
         }
         within(150.0, async {
             let (phone, index) = phone::connect(&pairs).await?;
-            log!("session", "connected, iOS {}.{}", phone.version().0, phone.version().1);
+            let model = phone.property("ProductType").and_then(|v| v.into_string()).unwrap_or_default();
+            log!("session", "connected, {model}, iOS {}.{}", phone.version().0, phone.version().1);
             image::ensure(&phone).await?;
             let name = device_name(&phone).await.unwrap_or_else(|| pairs[index].name.clone());
-            if !name.is_empty() {
-                (self.events)(Event::Device(name));
-            }
+            (self.events)(Event::Device(name, model));
             Ok(phone)
         }).await
     }
@@ -227,12 +228,14 @@ impl Work {
             Ok(()) => {
                 self.shared.live.store(true, Relaxed);
                 (self.events)(Event::Live);
-                let clipboard = Arc::new(Clipboard::new(phone.clone()));
+                let clipboard = Arc::new(Clipboard::new(phone.clone(), self.events.clone()));
                 let (stop, halt) = watch::channel(false);
                 let commands = self.command_queue.take().expect("a session runs once");
                 let jobs = self.job_queue.take().expect("a session runs once");
                 let (tell, heard) = watch::channel(language::Heard::default());
-                let worker = Worker::new(phone.clone(), clipboard.clone(), self.events.clone(), self.flags.clone(), heard);
+                let doubt = Arc::new(Notify::new());
+                let worker = Worker::new(phone.clone(), clipboard.clone(), self.events.clone(), self.flags.clone(), heard,
+                    doubt.clone());
                 let helpers = [
                     tokio::spawn(worker.run(gate(commands, halt.clone(), 256))),
                     tokio::spawn(Tools::new(phone.clone())
@@ -243,7 +246,7 @@ impl Work {
                 tasks.push(tokio::spawn(keep_awake(phone.clone())));
                 tasks.push(tokio::spawn(sync_clipboard(clipboard, self.events.clone())));
                 tasks.push(tokio::spawn(front::follow(phone.clone(), self.events.clone())));
-                tasks.push(tokio::spawn(language::follow(phone.clone(), tell)));
+                tasks.push(tokio::spawn(language::follow(phone.clone(), tell, doubt)));
                 tokio::select! {
                     _ = stopped.wait_for(|stop| *stop) => {}
                     _ = ended.wait_for(|end| *end) => {}

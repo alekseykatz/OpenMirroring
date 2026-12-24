@@ -1,14 +1,22 @@
 //! Files for the phone: they are put on its clipboard as they are, then the app on its screen can paste them.
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use idevice::RemoteXpcClient;
 use idevice::core_device::GENERAL_PASTEBOARD;
 use idevice::xpc::XPCObject;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use super::clipboard::Clipboard;
 use super::core::{dict, text};
 use super::grab::KINDS;
+use super::phone::Wire;
 use super::{Fail, Res, within};
 
 const SERVICE: &str = "com.apple.coredevice.pasteboardservice";
@@ -26,6 +34,37 @@ fn kind(path: &Path) -> &'static str {
         other => other,
     };
     KINDS.iter().find(|(_, known)| *known == ending).map_or("public.data", |(kind, _)| kind)
+}
+
+/// Counts what goes to the phone. It is taken only as fast as the phone reads it.
+#[derive(Debug)]
+struct Counted {
+    wire: Wire,
+    sent: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wire).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let taken = Pin::new(&mut self.wire).poll_write(cx, data);
+        if let Poll::Ready(Ok(count)) = &taken {
+            self.sent.fetch_add(*count, Relaxed);
+        }
+        taken
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wire).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wire).poll_shutdown(cx)
+    }
 }
 
 /// One file in every form that it is offered in, its own one first.
@@ -74,14 +113,27 @@ impl Clipboard {
         let files = tokio::task::spawn_blocking(move || read(&paths)).await
             .map_err(|_| Fail::Link(-981, "reading stopped".into()))??;
         let size: usize = files.iter().map(|forms| forms[0].1.len()).sum();
+        let all: usize = files.iter().flatten().map(|(_, data)| data.len()).sum();
         let before = self.changes().await;
-        within(240.0, async {
-            let mut wire = RemoteXpcClient::new(self.phone.open(SERVICE).await?).await?;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let work = within(240.0, async {
+            let wire = Counted { wire: self.phone.open(SERVICE).await?, sent: sent.clone() };
+            let mut wire = RemoteXpcClient::new(wire).await?;
             wire.do_handshake().await?;
             wire.send_object(message(files), true).await?;
             wire.recv().await?;
             Ok(())
-        }).await?;
+        });
+        let told = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.tell((0, 1), sent.load(Relaxed), all);
+            }
+        };
+        tokio::select! {
+            result = work => result?,
+            () = told => {}
+        }
         let after = self.changes().await;
         self.mine(after);
         let accepted = before.is_none() || after != before;

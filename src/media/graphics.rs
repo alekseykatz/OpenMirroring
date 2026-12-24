@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
 };
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
 #[derive(Clone)]
@@ -18,7 +19,13 @@ pub struct Graphics {
     pub context: ID3D11DeviceContext,
     /// Whether the card can decode video at all.
     pub video: bool,
+    /// Whether pictures may be read where the decoder has put them. Windows does not promise that, so only for cards
+    /// where it was tried. All others copy every picture first.
+    pub direct: bool,
 }
+
+/// Intel and NVIDIA.
+const TRIED: [u32; 2] = [0x8086, 0x10DE];
 
 impl Graphics {
     pub fn new() -> windows::core::Result<Self> {
@@ -30,7 +37,14 @@ impl Graphics {
                 flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
             }
             match Self::create(kind, flags) {
-                Ok((device, context)) => return Ok(Graphics { device, context, video }),
+                Ok((device, context)) => {
+                    let card = unsafe { device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|card| card.GetDesc()) };
+                    let level = unsafe { device.GetFeatureLevel() }.0;
+                    let direct = video && level >= D3D_FEATURE_LEVEL_10_1.0 && card.as_ref().is_ok_and(|card| TRIED.contains(&card.VendorId));
+                    let name = card.map(|card| String::from_utf16_lossy(&card.Description)).unwrap_or_default();
+                    crate::log!("graphics", "{}, level {level:x}, video: {video}", name.trim_end_matches('\0'));
+                    return Ok(Graphics { device, context, video, direct });
+                }
                 Err(error) => last = Some(error),
             }
         }

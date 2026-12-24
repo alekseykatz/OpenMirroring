@@ -1,11 +1,14 @@
 //! The windows of the program, drawn with Direct2D.
 pub mod app;
 pub mod art;
+mod cover;
+mod desktop;
 pub mod drag;
 pub mod edit;
 pub mod menu;
 pub mod motion;
 pub mod paint;
+pub mod phones;
 pub mod reader;
 pub mod receive;
 pub mod screens;
@@ -67,7 +70,17 @@ pub enum Act {
     Record,
     /// Pauses the recording or goes on with it.
     Pause,
+    /// Opens the folder with the films, and the one with the files from the phone.
     Folder,
+    Files,
+    /// Asks whether there is a newer version.
+    LookForUpdate,
+    /// Downloads it and puts it in the place of this one.
+    Update,
+    /// Opens the page where it can be had.
+    UpdatePage,
+    /// Takes the program off the computer.
+    Remove,
     // the question on the screen
     Yes,
     No,

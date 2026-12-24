@@ -150,9 +150,9 @@ fn message(p: &Painter, r: Rect, look: &Look, m: Message) -> Links {
     });
     y += height(title, 22.0 * u, 600, 2.0) + 4.0 * u;
     rise(p, look.entry.part(2), || {
-        p.lines(column(y), detail, 15.0 * u, 400, s.soft, Align::Centre, 4);
+        p.lines(column(y), detail, 15.0 * u, 400, s.soft, Align::Centre, 5);
     });
-    y += height(detail, 15.0 * u, 400, 4.0);
+    y += height(detail, 15.0 * u, 400, 5.0);
     // A long text pushes the buttons down.
     let buttons = (middle + 88.0 * u).max(y + 15.0 * u);
     let mut links = Links::new();

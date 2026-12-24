@@ -1,10 +1,11 @@
 //! Which language the keyboard of the phone has. The phone writes every change into its journal. Only the lines of the
 //! keyboard process are asked for, and nothing but the short name of the language is taken from them.
+use std::sync::Arc;
 use std::time::Duration;
 
 use idevice::Idevice;
 use plist::Value;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
 
 use super::phone::Phone;
@@ -24,6 +25,9 @@ pub struct Heard {
     pub language: String,
     /// How often the phone has told a language.
     pub count: u32,
+    /// How often the journal was opened, and how often its process was looked at again.
+    pub opened: u32,
+    pub checked: u32,
 }
 
 /// The short name of a language of Windows, such as "ru" for 0x419.
@@ -33,33 +37,52 @@ pub fn code(language: u16) -> String {
     String::from_utf16_lossy(&text[..(length.max(1) - 1) as usize]).to_lowercase()
 }
 
-/// Goes on for as long as the session lasts.
-pub async fn follow(phone: Phone, heard: watch::Sender<Heard>) {
+/// Nothing was heard after a change of the language. The phone starts its keyboard process anew now and then, and the
+/// journal of the old one stays silent. True when it is read from a new one now.
+pub async fn anew(heard: &mut watch::Receiver<Heard>, doubt: &Notify) -> bool {
+    let before = heard.borrow().clone();
+    doubt.notify_one();
+    let looked = heard.wait_for(|h| h.open && (h.checked, h.opened) != (before.checked, before.opened));
+    let looked = tokio::time::timeout(Duration::from_millis(1200), looked).await.is_ok_and(|h| h.is_ok());
+    looked && heard.borrow().opened != before.opened
+}
+
+/// Goes on for as long as the session lasts. With a doubt the process is looked at again at once.
+pub async fn follow(phone: Phone, heard: watch::Sender<Heard>, doubt: Arc<Notify>) {
     let mut pause = 2;
     loop {
-        let result = listen(&phone, &heard).await;
+        let result = listen(&phone, &heard, &doubt).await;
         pause = if heard.borrow().open { 2 } else { (pause * 2).min(60) };
         heard.send_modify(|h| h.open = false);
-        if let Err(fail) = result {
-            crate::log!("language", "{}", fail.short());
+        let Err(fail) = result else { continue };
+        crate::log!("language", "{}", fail.short());
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(pause)) => {}
+            _ = doubt.notified() => {}
         }
-        tokio::time::sleep(Duration::from_secs(pause)).await;
     }
 }
 
-async fn listen(phone: &Phone, heard: &watch::Sender<Heard>) -> Res<()> {
+/// Ends when the phone has started the process anew.
+async fn listen(phone: &Phone, heard: &watch::Sender<Heard>, doubt: &Notify) -> Res<()> {
     let process = within(10.0, keyboard(phone)).await?;
     let (mut line, _) = within(10.0, ask(phone, "StartActivity", process)).await?;
-    heard.send_modify(|h| h.open = true);
+    // What was told by an earlier process may not be true any more.
+    heard.send_modify(|h| (h.open, h.opened, h.language) = (true, h.opened.wrapping_add(1), String::new()));
     loop {
         // The phone may start the process anew, and then nothing would come any more.
-        let Ok(first) = tokio::time::timeout(Duration::from_secs(30), line.read_raw(1)).await else {
-            if within(10.0, keyboard(phone)).await? != process {
-                return Ok(());
+        let first = tokio::select! {
+            first = line.read_raw(1) => first?,
+            _ = async { tokio::select! { _ = tokio::time::sleep(Duration::from_secs(30)) => {} _ = doubt.notified() => {} } } => {
+                if within(10.0, keyboard(phone)).await? != process {
+                    crate::log!("language", "the phone has started its keyboard process anew");
+                    return Ok(());
+                }
+                heard.send_modify(|h| h.checked = h.checked.wrapping_add(1));
+                continue;
             }
-            continue;
         };
-        if first?.first() != Some(&2) {
+        if first.first() != Some(&2) {
             return Err(Fail::Link(-980, "a strange line in the journal".into()));
         }
         let size = line.read_raw(4).await?;

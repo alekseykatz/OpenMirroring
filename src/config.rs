@@ -13,7 +13,8 @@ impl Config {
         let path = path.unwrap_or_else(|| crate::paths::data_dir().join("viewer.json"));
         let mut values = json!({
             "scale": 0.0, "muted": false, "on_top": false, "frame": true, "sides": true, "gpu": true,
-            "centre": null, "phone": "", "language": "auto", "keys": {}, "dimmed": null
+            "centre": null, "phone": "", "model": "", "language": "auto", "keys": {}, "dimmed": null,
+            "updates": true, "asked": 0
         });
         let values = values.as_object_mut().map(std::mem::take).unwrap_or_default();
         let mut config = Config { path, values };

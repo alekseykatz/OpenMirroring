@@ -29,9 +29,10 @@ fn halved(p: &Pixels) -> Pixels {
     Pixels { width: w as u32, height: h as u32, data }
 }
 
+const ROOM: usize = 24;
+
 /// This part of the picture, in shares of its size, with some room around it: words at the very edge are not read.
 pub fn part(p: &Pixels, area: Rect) -> Pixels {
-    const ROOM: usize = 24;
     let (wide, high) = (p.width as usize, p.height as usize);
     let end = |from: usize, share: f32, all: usize| ((share * all as f32).round() as usize).clamp(from + 1, all);
     let (x, y) = (((area.x * wide as f32) as usize).min(wide - 1), ((area.y * high as f32) as usize).min(high - 1));
@@ -100,8 +101,13 @@ pub fn find(p: &Pixels, wanted: &[&str]) -> Result<Option<(f64, f64)>> {
     let languages: Vec<Language> = OcrEngine::AvailableRecognizerLanguages()?.into_iter()
         .filter(|l| l.LanguageTag().is_ok_and(|tag| ["en", "ru"].iter().any(|l| tag.to_string().starts_with(l)))).collect();
     let mut best: Option<(u8, (f64, f64))> = None;
-    for language in languages {
-        let seen = OcrEngine::TryCreateFromLanguage(&language)?.RecognizeAsync(&bitmap)?.join()?;
+    // All at the same time, and the others are not waited for when an entry of its own is found.
+    let jobs = languages.iter().map(|language| OcrEngine::TryCreateFromLanguage(language)?.RecognizeAsync(&bitmap)).collect::<Result<Vec<_>>>()?;
+    for job in jobs {
+        if best.is_some_and(|(rate, _)| rate == 3) {
+            break;
+        }
+        let seen = job.join()?;
         for line in seen.Lines()? {
             let words: Vec<_> = line.Words()?.into_iter().collect();
             let texts: Vec<String> = words.iter().map(|w| w.Text().unwrap_or_default().to_string()).collect();
@@ -114,4 +120,18 @@ pub fn find(p: &Pixels, wanted: &[&str]) -> Result<Option<(f64, f64)>> {
         }
     }
     Ok(best.map(|(_, middle)| middle))
+}
+
+/// The same for a picture that is only a moment later: first near the place where it was then, which is much faster.
+pub fn find_again(p: &Pixels, before: Option<(f64, f64)>, wanted: &[&str]) -> Result<Option<(f64, f64)>> {
+    if let Some((_, y)) = before {
+        let top = (y as f32 - 0.08).clamp(0.0, 0.84);
+        let some = part(p, Rect { x: 0.0, y: top, w: 1.0, h: 0.16 });
+        if let Some((x, y)) = find(&some, wanted)? {
+            let whole = |share: f64, size: u32, from: usize, all: u32| (share * size as f64 - ROOM as f64 + from as f64) / all as f64;
+            let from = (top * p.height as f32) as usize;
+            return Ok(Some((whole(x, some.width, 0, p.width), whole(y, some.height, from, p.height))));
+        }
+    }
+    find(p, wanted)
 }

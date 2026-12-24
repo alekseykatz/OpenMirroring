@@ -10,6 +10,7 @@ pub mod hid;
 pub mod http;
 pub mod image;
 pub mod language;
+pub mod names;
 pub mod offer;
 pub mod pair;
 pub mod phone;
@@ -17,6 +18,7 @@ pub mod rtp;
 pub mod session;
 pub mod stream;
 pub mod tools;
+pub mod update;
 
 use idevice::IdeviceError;
 

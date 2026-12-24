@@ -444,11 +444,11 @@ pub fn choice(p: &Painter, screen: Rect, chosen: Option<Rect>) {
 }
 
 /// Over the screen while files are held above it.
-pub fn welcome(p: &Painter, screen: Rect, radius: f32, text: &str, share: f32) {
+pub fn welcome(p: &Painter, screen: Rect, radii: [f32; 4], text: &str, share: f32) {
     let s = skin();
     p.block(screen, s.ground.alpha(if s.dark { 170 } else { 200 }));
     let gap = 4.0 + 8.0 * share;
-    p.stroke(&p.kit.squircle(screen.grown(-gap), (radius - gap).max(10.0)), BLUE, 3.0);
+    p.stroke(&p.kit.rounded(screen.grown(-gap), radii.map(|radius| (radius - gap).max(10.0))), BLUE, 3.0);
     // As on the screens without a picture.
     let ((x, y), u) = (screen.centre(), screen.w.min(screen.h) / 390.0);
     p.sized((x, y - 62.0 * u), 0.5 + 0.5 * share, || {

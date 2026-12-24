@@ -1,6 +1,6 @@
 //! Decodes the screen of the iPhone on its own thread. The newest picture waits for the window in a texture.
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::Interface;
 
-use super::ffmpeg::{self, Decoder, Frame};
+use super::ffmpeg::{self, Decoder, Held};
 use super::graphics::Graphics;
 use super::record::Tap;
 use crate::net::stream::{Display, Feed};
@@ -30,9 +30,29 @@ pub struct Picture {
     /// Black is 0 instead of 16.
     pub full_range: bool,
     pub matrix: i32,
+    /// When the texture belongs to the decoder.
+    pub loan: Option<Loan>,
+}
+
+/// A picture that is read where the decoder has put it.
+#[derive(Clone)]
+pub struct Loan {
+    /// Its number among the pictures in the texture.
+    pub slice: u32,
+    /// The size of the picture with what fills it up to whole pairs. The texture may be larger.
+    pub whole: (u32, u32),
+    _held: Arc<(Held, Arc<()>)>,
 }
 
 impl Picture {
+    /// The same picture in a texture of its own, for everything that cannot read the one of the decoder.
+    pub fn settled(&self, graphics: &Graphics) -> Option<Picture> {
+        let Some(loan) = &self.loan else { return Some(self.clone()) };
+        let texture = create(graphics, loan.whole, DXGI_FORMAT_NV12, false)?;
+        copy(graphics, &texture, &self.texture, loan.slice, loan.whole);
+        Some(Picture { texture: Arc::new(texture), loan: None, ..self.clone() })
+    }
+
     pub fn turn(&mut self, angle: i32) {
         self.rotation = (self.rotation + angle).rem_euclid(360);
         if angle % 180 != 0 {
@@ -59,6 +79,10 @@ struct Shared {
     turned: AtomicI32,
     /// Where the pictures go besides, while a film is made.
     tap: Mutex<Option<Tap>>,
+    /// The window is minimized, so nobody needs the pictures.
+    asleep: AtomicBool,
+    /// Pictures may be lent.
+    direct: AtomicBool,
 }
 
 pub struct Player {
@@ -75,11 +99,13 @@ impl Player {
         let shared = Arc::new(Shared {
             latest: Mutex::default(), mode: AtomicU8::new(0), failures: AtomicU32::new(0),
             card: AtomicBool::new(card), turned: AtomicI32::new(0), tap: Mutex::default(),
+            asleep: AtomicBool::new(false), direct: AtomicBool::new(graphics.direct),
         });
         let want_key = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             graphics, shared: shared.clone(), want_key: want_key.clone(), ready: Box::new(ready), description: None,
             decoder: None, on_card: false, display: Display::default(), upright: 0, pool: Vec::new(), corner: None, whole: None,
+            good: 0, stumbles: 0, packed: Vec::new(), missed: None, lends: false, lent: Arc::default(),
         };
         let _ = std::thread::Builder::new().name("video".into()).spawn(move || worker.run(input));
         (Player { shared, want_key }, feed)
@@ -87,6 +113,17 @@ impl Player {
 
     pub fn tap(&self, tap: Option<Tap>) {
         *self.shared.tap.lock().unwrap() = tap;
+    }
+
+    /// While the window is minimized the pictures are only decoded, because each one builds upon those before. The
+    /// newest one comes as soon as the window is back.
+    pub fn sleep(&self, on: bool) {
+        self.shared.asleep.store(on, Relaxed);
+    }
+
+    /// The window has found that a lent picture is not the same as its copy.
+    pub fn stop_lending(&self) {
+        self.shared.direct.store(false, Relaxed);
     }
 
     /// Turns every picture from now on by another quarter.
@@ -124,18 +161,43 @@ struct Worker {
     pool: Vec<Arc<ID3D11Texture2D>>,
     corner: Option<ID3D11Texture2D>,
     whole: Option<ID3D11Texture2D>,
+    /// Pictures from the card since something went wrong the last time, and how often that was.
+    good: u32,
+    stumbles: u32,
+    /// The memory for a picture from the processor.
+    packed: Vec<u8>,
+    /// The newest picture that nobody has seen.
+    missed: Option<Held>,
+    /// The pictures of this decoder can be read where they are, and as many of them are away as this has owners besides.
+    lends: bool,
+    lent: Arc<()>,
 }
 
 /// What came out of the decoder for one packet.
 enum Shown {
     Nothing,
-    Picture(Arc<ID3D11Texture2D>, u32, u32, (u32, u32)),
+    Picture(Arc<ID3D11Texture2D>, u32, u32, (u32, u32), Option<Loan>),
+    /// Decoded, but nobody looks.
+    Unseen,
     Failed,
 }
 
 impl Worker {
     fn run(mut self, input: Receiver<Feed>) {
-        while let Ok(item) = input.recv() {
+        loop {
+            let item = if self.missed.is_none() { input.recv().map_err(|_| RecvTimeoutError::Disconnected) }
+                else { input.recv_timeout(Duration::from_millis(30)) };
+            // On a screen that stands still no other picture may come.
+            if !self.shared.asleep.load(Relaxed)
+                && let Some(Shown::Picture(texture, w, h, crop, loan)) = self.missed.take().and_then(|held| self.keep(held))
+            {
+                self.show(texture, w, h, crop, loan);
+            }
+            let item = match item {
+                Ok(item) => item,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
             match item {
                 Feed::Description(description) => {
                     self.description = Some(description);
@@ -161,7 +223,9 @@ impl Worker {
     }
 
     fn set(&self, mode: Mode) {
-        self.shared.mode.store(mode as u8, Relaxed);
+        if self.shared.mode.swap(mode as u8, Relaxed) != mode as u8 && mode != Mode::Checking {
+            crate::log!("video", "decoded by: {mode:?}");
+        }
     }
 
     fn open(&mut self) -> bool {
@@ -169,13 +233,14 @@ impl Worker {
         if self.shared.card.load(Relaxed) && self.graphics.video {
             self.set(Mode::Checking);
             self.on_card = true;
-            self.decoder = Decoder::hevc(description, Some(&self.graphics.device)).ok();
+            self.lends = self.shared.direct.load(Relaxed);
+            self.decoder = Decoder::hevc(description, Some((&self.graphics.device, self.lends))).ok();
             if self.decoder.is_some() {
                 return true;
             }
             self.give_up_card();
         }
-        self.on_card = false;
+        (self.on_card, self.lends) = (false, false);
         if self.shared.mode.load(Relaxed) != Mode::Reserve as u8 {
             self.set(Mode::Processor);
         }
@@ -195,24 +260,39 @@ impl Worker {
             return false;
         }
         match self.decode(data) {
-            Shown::Picture(texture, w, h, crop) => {
+            shown @ (Shown::Picture(..) | Shown::Unseen) => {
                 self.shared.failures.store(0, Relaxed);
                 if self.on_card {
                     self.set(Mode::Card);
+                    self.good += 1;
                 }
-                self.show(texture, w, h, crop);
+                if let Shown::Picture(texture, w, h, crop, loan) = shown {
+                    self.show(texture, w, h, crop, loan);
+                }
                 true
             }
             Shown::Nothing if !key => true,
             _ if self.on_card => {
-                self.give_up_card();
                 self.decoder = None;
-                // The processor can begin with this picture only if it is complete.
+                // A card that has worked so far lost a packet or got a screen of another size. It may go on: the
+                // processor would need far more power for the same.
+                if self.good == 0 && self.lends {
+                    // Perhaps the driver only refuses to lend.
+                    crate::log!("video", "the pictures are copied");
+                    self.shared.direct.store(false, Relaxed);
+                } else {
+                    self.stumbles = if self.good > 600 { 1 } else { self.stumbles + 1 };
+                    if std::mem::take(&mut self.good) == 0 && self.stumbles == 1 || self.stumbles > 4 {
+                        self.give_up_card();
+                    }
+                }
+                // A decoder can begin with this picture only if it is complete.
                 key && self.open() && match self.decode(data) {
-                    Shown::Picture(texture, w, h, crop) => {
-                        self.show(texture, w, h, crop);
+                    Shown::Picture(texture, w, h, crop, loan) => {
+                        self.show(texture, w, h, crop, loan);
                         true
                     }
+                    Shown::Unseen => true,
                     _ => false,
                 }
             }
@@ -223,16 +303,24 @@ impl Worker {
     fn decode(&mut self, data: &[u8]) -> Shown {
         let Some(mut decoder) = self.decoder.take() else { return Shown::Failed };
         let (mut shown, mut failed) = (Shown::Nothing, false);
-        let result = decoder.decode(data, |frame| match self.keep(frame) {
-            Some(picture) => shown = picture,
-            None => failed = true,
+        let result = decoder.hold(data, |held| {
+            // A film needs every picture.
+            if self.shared.asleep.load(Relaxed) && self.shared.tap.lock().unwrap().is_none() {
+                (self.missed, shown) = (Some(held), Shown::Unseen);
+                return;
+            }
+            self.missed = None;
+            match self.keep(held) {
+                Some(picture) => shown = picture,
+                None => failed = true,
+            }
         });
         self.decoder = Some(decoder);
         if result.is_err() || failed { Shown::Failed } else { shown }
     }
 
-    /// Copies the frame out of the decoder, which needs its own memory again.
-    fn keep(&mut self, frame: &Frame) -> Option<Shown> {
+    /// Lends the frame to the window, or copies it out of the decoder, which needs its own memory again.
+    fn keep(&mut self, frame: Held) -> Option<Shown> {
         let (w, h) = (frame.width as u32, frame.height as u32);
         if !(64..=8192).contains(&w) || !(64..=8192).contains(&h) {
             return None;
@@ -247,14 +335,20 @@ impl Worker {
             let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }?;
             let mut about = D3D11_TEXTURE2D_DESC::default();
             unsafe { source.GetDesc(&mut about) };
-            let target = self.texture(even, about.Format)?;
-            let area = D3D11_BOX { left: 0, top: 0, front: 0, right: even.0, bottom: even.1, back: 1 };
-            unsafe {
-                self.graphics.context.CopySubresourceRegion(&*target, 0, 0, 0, 0, source, frame.data[1] as usize as u32,
-                    Some(&area));
+            let slice = frame.data[1] as usize as u32;
+            // The encoder of a film may hold many, so it gets copies.
+            if self.lends && about.Format == DXGI_FORMAT_NV12 && about.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
+                && self.shared.direct.load(Relaxed) && Arc::strong_count(&self.lent) <= ffmpeg::LENT && self.shared.tap.lock().unwrap().is_none()
+            {
+                let source = Arc::new(source.clone());
+                let crop = self.look_on_card(&source, slice, even, vw, vh);
+                let loan = Loan { slice, whole: even, _held: Arc::new((frame, self.lent.clone())) };
+                return Some(Shown::Picture(source, vw, vh, crop, Some(loan)));
             }
-            let crop = if about.Format == DXGI_FORMAT_NV12 { self.look_on_card(&target, vw, vh) } else { (vw, vh) };
-            return Some(Shown::Picture(target, vw, vh, crop));
+            let target = self.texture(even, about.Format)?;
+            copy(&self.graphics, &target, source, slice, even);
+            let crop = if about.Format == DXGI_FORMAT_NV12 { self.look_on_card(&target, 0, even, vw, vh) } else { (vw, vh) };
+            return Some(Shown::Picture(target, vw, vh, crop, None));
         }
         if frame.format != ffmpeg::YUV420P && frame.format != ffmpeg::YUVJ420P {
             return None;
@@ -266,7 +360,8 @@ impl Worker {
             std::slice::from_raw_parts(frame.data[i], frame.linesize[i] as usize * rows as usize)
         };
         let (y, u, v) = (plane(0, h), plane(1, h.div_ceil(2)), plane(2, h.div_ceil(2)));
-        let mut packed = vec![0u8; (even.0 * even.1 * 3 / 2) as usize];
+        let mut packed = std::mem::take(&mut self.packed);
+        packed.resize((even.0 * even.1 * 3 / 2) as usize, 0);
         let wide = even.0 as usize;
         for (to, from) in packed.chunks_mut(wide).zip(y.chunks(frame.linesize[0] as usize)) {
             to[..w as usize].copy_from_slice(&from[..w as usize]);
@@ -283,7 +378,8 @@ impl Worker {
             self.graphics.context.UpdateSubresource(&*target, 0, None, packed.as_ptr() as *const _, even.0,
                 packed.len() as u32);
         }
-        Some(Shown::Picture(target, vw, vh, active_area(y, frame.linesize[0] as usize, vw, vh)))
+        self.packed = packed;
+        Some(Shown::Picture(target, vw, vh, active_area(y, frame.linesize[0] as usize, vw, vh), None))
     }
 
     /// The size without the rows and columns that only fill up the last blocks.
@@ -304,55 +400,35 @@ impl Worker {
         if let Some(free) = self.pool.iter().find(|texture| Arc::strong_count(texture) == 1) {
             return Some(free.clone());
         }
-        let new = Arc::new(self.create(size, format, false)?);
+        let new = Arc::new(create(&self.graphics, size, format, false)?);
         if self.pool.len() < 5 {
             self.pool.push(new.clone());
         }
         Some(new)
     }
 
-    fn create(&self, (width, height): (u32, u32), format: DXGI_FORMAT, readable: bool) -> Option<ID3D11Texture2D> {
-        let mut about = D3D11_TEXTURE2D_DESC {
-            Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: if readable { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
-            // The second one is only for a film: the card reads such pictures only with it.
-            BindFlags: if readable { 0 } else { (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32 },
-            CPUAccessFlags: if readable { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 },
-            MiscFlags: 0,
-        };
-        let mut texture = None;
-        if unsafe { self.graphics.device.CreateTexture2D(&about, None, Some(&mut texture)) }.is_err() && !readable {
-            about.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-            unsafe { self.graphics.device.CreateTexture2D(&about, None, Some(&mut texture)) }.ok()?;
-        }
-        texture
-    }
-
     /// Finds a picture that is smaller than its frame. One corner tells almost always that there is none, so the
     /// whole frame rarely has to leave the graphics card.
-    fn look_on_card(&mut self, source: &ID3D11Texture2D, w: u32, h: u32) -> (u32, u32) {
+    fn look_on_card(&mut self, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), w: u32, h: u32) -> (u32, u32) {
         if self.corner.is_none() {
-            self.corner = self.create((2, 2), DXGI_FORMAT_NV12, true);
+            self.corner = create(&self.graphics, (2, 2), DXGI_FORMAT_NV12, true);
         }
         let Some(corner) = &self.corner else { return (w, h) };
         let (x, y) = ((w - 2) & !1, (h - 2) & !1);
         let area = D3D11_BOX { left: x, top: y, front: 0, right: x + 2, bottom: y + 2, back: 1 };
-        unsafe { self.graphics.context.CopySubresourceRegion(corner, 0, 0, 0, 0, source, 0, Some(&area)) };
+        unsafe { self.graphics.context.CopySubresourceRegion(corner, 0, 0, 0, 0, source, slice, Some(&area)) };
         if !self.read(corner, |luma, _| (121..=134).contains(&luma[0])).unwrap_or(false) {
             return (w, h);
         }
-        let mut about = D3D11_TEXTURE2D_DESC::default();
-        unsafe { source.GetDesc(&mut about) };
         let mut have = D3D11_TEXTURE2D_DESC::default();
         if let Some(whole) = &self.whole {
             unsafe { whole.GetDesc(&mut have) };
         }
-        if (have.Width, have.Height) != (about.Width, about.Height) {
-            self.whole = self.create((about.Width, about.Height), DXGI_FORMAT_NV12, true);
+        if (have.Width, have.Height) != size {
+            self.whole = create(&self.graphics, size, DXGI_FORMAT_NV12, true);
         }
         let Some(whole) = &self.whole else { return (w, h) };
-        unsafe { self.graphics.context.CopyResource(whole, source) };
+        copy(&self.graphics, whole, source, slice, size);
         self.read(whole, |luma, stride| active_area(luma, stride, w, h)).unwrap_or((w, h))
     }
 
@@ -382,7 +458,7 @@ impl Worker {
         }
     }
 
-    fn show(&mut self, texture: Arc<ID3D11Texture2D>, w: u32, h: u32, crop: (u32, u32)) {
+    fn show(&mut self, texture: Arc<ID3D11Texture2D>, w: u32, h: u32, crop: (u32, u32), loan: Option<Loan>) {
         let rotation = match self.display.rotation {
             // The stream itself may already be turned.
             Some(rotation) if self.display.size.is_none_or(|(dw, dh)| (w > h) == (dw > dh)) => rotation,
@@ -390,7 +466,7 @@ impl Worker {
         };
         let (full_range, matrix) = self.decoder.as_ref().map_or((false, 2), Decoder::colour);
         let mut picture = Picture {
-            texture, crop, rotation, size: if rotation % 180 == 0 { (w, h) } else { (h, w) }, full_range, matrix,
+            texture, crop, rotation, size: if rotation % 180 == 0 { (w, h) } else { (h, w) }, full_range, matrix, loan,
         };
         if self.upright != rotation {
             // The phone tells it now by itself.
@@ -398,12 +474,37 @@ impl Worker {
             self.shared.turned.store(0, Relaxed);
         }
         picture.turn(self.shared.turned.load(Relaxed) % 360);
-        if let Some(tap) = &*self.shared.tap.lock().unwrap() {
-            tap.picture(&picture);
+        // The film may have begun after the picture was lent.
+        if let Some(tap) = &*self.shared.tap.lock().unwrap() && let Some(own) = picture.settled(&self.graphics) {
+            tap.picture(&own);
         }
         *self.shared.latest.lock().unwrap() = Some(picture);
         (self.ready)();
     }
+}
+
+fn create(graphics: &Graphics, (width, height): (u32, u32), format: DXGI_FORMAT, readable: bool) -> Option<ID3D11Texture2D> {
+    let mut about = D3D11_TEXTURE2D_DESC {
+        Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: if readable { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
+        // The second one is only for a film: the card reads such pictures only with it.
+        BindFlags: if readable { 0 } else { (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32 },
+        CPUAccessFlags: if readable { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 },
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    if unsafe { graphics.device.CreateTexture2D(&about, None, Some(&mut texture)) }.is_err() && !readable {
+        about.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        unsafe { graphics.device.CreateTexture2D(&about, None, Some(&mut texture)) }.ok()?;
+    }
+    texture
+}
+
+/// One picture out of a texture that may hold several.
+fn copy(graphics: &Graphics, to: &ID3D11Texture2D, from: &ID3D11Texture2D, slice: u32, (width, height): (u32, u32)) {
+    let area = D3D11_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 };
+    unsafe { graphics.context.CopySubresourceRegion(to, 0, 0, 0, 0, from, slice, Some(&area)) };
 }
 
 /// Some iPhones put a smaller picture in the top left corner on a grey background during motion.

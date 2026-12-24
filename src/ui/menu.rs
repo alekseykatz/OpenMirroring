@@ -1,4 +1,6 @@
 //! The menu and the small explanations, as windows of their own.
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -61,6 +63,8 @@ const EDGE: f32 = 18.0;
 const ROW: f32 = 28.0;
 const GAP: f32 = 11.0;
 const PAD: f32 = 5.0;
+/// So long the mouse may stand on another row before the open part on the side gives way to it.
+const REST: Duration = Duration::from_millis(300);
 
 struct Level {
     hwnd: HWND,
@@ -84,6 +88,10 @@ pub struct Menu {
     area: RECT,
     /// It was drawn on the way, and not yet at rest.
     moved: bool,
+    /// Where the mouse was last on the row that has opened the part on the side.
+    left_at: (i32, i32),
+    /// The row that the mouse only crosses on its way to that part, and since when it stands there.
+    crossed: Option<(usize, usize, Instant)>,
 }
 
 pub(super) fn popup(owner: HWND, r: RECT, through: bool) -> Result<HWND> {
@@ -149,7 +157,7 @@ impl Menu {
     /// At a place on the screen in pixels; with `right` its right edge is there.
     pub fn open(kit: &Kit, owner: HWND, scale: f32, area: RECT, at: (i32, i32), right: bool, items: Vec<Item>)
         -> Result<Menu> {
-        let mut menu = Menu { levels: Vec::new(), scale, owner, area, moved: false };
+        let mut menu = Menu { levels: Vec::new(), scale, owner, area, moved: false, left_at: at, crossed: None };
         menu.add(kit, at, right, items)?;
         Ok(menu)
     }
@@ -193,6 +201,11 @@ impl Menu {
 
     /// Draws the next picture of a movement. True while there is one.
     pub fn frame(&mut self, kit: &Kit, wait: bool) -> bool {
+        if let Some((level, row, _)) = self.crossed.take_if(|(.., since)| since.elapsed() > REST)
+            && level < self.levels.len()
+        {
+            self.point(kit, level, Some(row));
+        }
         let moving = self.levels.iter().any(|level| level.mark.moving() || level.lit.moving());
         if moving || self.moved {
             self.draw(kit, wait && moving);
@@ -237,9 +250,32 @@ impl Menu {
 
     /// The mouse is here, in pixels of the screen.
     pub fn hover(&mut self, kit: &Kit, at: (i32, i32)) {
-        if let Some((level, row)) = self.at(at) {
-            self.point(kit, level, row);
+        self.crossed = None;
+        let Some((level, row)) = self.at(at) else { return };
+        if self.levels[level].hover == row {
+            self.left_at = at;
+        } else if level + 1 < self.levels.len() {
+            // Between the rows and the part on the side there is a small gap.
+            let Some(row) = row else { return };
+            if self.on_the_way(level + 1, at) {
+                self.crossed = Some((level, row, Instant::now()));
+                return;
+            }
         }
+        self.point(kit, level, row);
+        self.left_at = at;
+    }
+
+    /// Whether the mouse goes from its row to this part: inside of the triangle between both.
+    fn on_the_way(&self, level: usize, at: (i32, i32)) -> bool {
+        let (part, px) = (&self.levels[level], |v: f32| v * self.scale);
+        let side = part.place.0 as f32 + px(EDGE);
+        let (top, bottom) = (part.place.1 as f32 + px(EDGE - 12.0), part.place.1 as f32 + px(part.size.1 - EDGE + 12.0));
+        // A hand does not move in a straight line.
+        let from = (self.left_at.0 as f32 - px(10.0), self.left_at.1 as f32);
+        let way = (at.0 as f32 - from.0) / (side - from.0);
+        let edge = |y: f32| from.1 + (y - from.1) * way;
+        side > from.0 && (0.0..=1.0).contains(&way) && (edge(top)..=edge(bottom)).contains(&(at.1 as f32))
     }
 
     fn point(&mut self, kit: &Kit, level: usize, row: Option<usize>) {

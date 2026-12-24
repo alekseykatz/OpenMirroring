@@ -1,6 +1,6 @@
 //! The clipboard of the iPhone. What is copied on one side comes to the other by itself.
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use idevice::core_device::{
@@ -12,6 +12,7 @@ use tokio::time::{Instant, sleep};
 
 use super::grab::{KINDS, kinds};
 use super::phone::{Phone, Wire};
+use super::session::Events;
 use super::{Fail, Res, within};
 
 const CHANGED: &str = "com.apple.pasteboard.notify.changed";
@@ -41,6 +42,9 @@ struct Marks {
 
 pub struct Clipboard {
     pub(super) phone: Phone,
+    pub(super) events: Events,
+    /// The percent that were told last.
+    pub(super) percent: AtomicU32,
     /// A file is being taken: what is copied for that stays out of the clipboard of Windows.
     pub(super) quiet: AtomicBool,
     /// What this computer has sent last: the phone reports it back as a change.
@@ -89,9 +93,9 @@ fn content(snapshot: &PasteboardSnapshot) -> Option<Clip> {
 }
 
 impl Clipboard {
-    pub fn new(phone: Phone) -> Self {
+    pub fn new(phone: Phone, events: Events) -> Self {
         Clipboard {
-            phone, quiet: AtomicBool::new(false), sent: Mutex::default(), marks: Mutex::default(), turn: Default::default(),
+            phone, events, percent: AtomicU32::new(0), quiet: AtomicBool::new(false), sent: Mutex::default(), marks: Mutex::default(), turn: Default::default(),
         }
     }
 

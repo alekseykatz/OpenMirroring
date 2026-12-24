@@ -9,7 +9,7 @@ use idevice::core_device::{
     TOUCHSCREEN_STATE_RELEASE, TouchscreenContact, UniversalHidServiceClient,
 };
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep};
 
 use super::clipboard::{Clip, Clipboard};
@@ -25,23 +25,36 @@ pub enum Button {
     Lock,
     VolumeUp,
     VolumeDown,
+    /// The key of a keyboard that silences.
     Mute,
+    /// The switch above the volume keys, up to iPhone 15. Every press moves it to its other place.
+    Ring,
+    /// It has taken the place of the switch.
+    Action,
     Siri,
     /// Shows or hides the keyboard on the screen, as the eject key of a real keyboard does.
     Keyboard,
 }
 
 impl Button {
-    fn code(self) -> u64 {
+    /// The page and the number in the tables of USB HID.
+    fn code(self) -> (u64, u64) {
         match self {
-            Button::Home => 0x40,
-            Button::Lock => 0x30,
-            Button::VolumeUp => 0xE9,
-            Button::VolumeDown => 0xEA,
-            Button::Mute => 0xE2,
-            Button::Siri => 0xCF,
-            Button::Keyboard => 0xB8,
+            Button::Home => (0x0C, 0x40),
+            Button::Lock => (0x0C, 0x30),
+            Button::VolumeUp => (0x0C, 0xE9),
+            Button::VolumeDown => (0x0C, 0xEA),
+            Button::Mute => (0x0C, 0xE2),
+            Button::Siri => (0x0C, 0xCF),
+            Button::Keyboard => (0x0C, 0xB8),
+            Button::Action => (0x0B, 0x2D),
+            Button::Ring => (0x0B, 0x2E),
         }
+    }
+
+    /// How long it is held at least. iOS takes a shorter press of the Action button for a mistake.
+    fn hold(self) -> Duration {
+        if self == Button::Action { Duration::from_secs(1) } else { HOLD }
     }
 }
 
@@ -139,14 +152,16 @@ pub struct Worker {
     buttons: Option<IndigoHidClient<Wire>>,
     keyboard: Option<MainKeyboardService>,
     heard: watch::Receiver<Heard>,
+    /// Rung when nothing was heard.
+    doubt: Arc<Notify>,
     /// How often the phone had told a language when its keyboard was connected. That keyboard has a language of its
     /// own, so what was told before does not count.
     since: u32,
     /// The language the phone shall write in, empty when it does not matter.
     want: String,
-    /// The phone does not have that language or no field is open. The number is the same as in `since`: when the phone
-    /// has told something new, it is worth another try.
-    stuck: Option<u32>,
+    /// The phone does not have that language or no field is open. When the phone has
+    /// told something new since then, or its journal was opened again, it is worth another try.
+    stuck: Option<(u32, u32)>,
     /// Where the finger is on the screen.
     contact: Option<(u16, u16)>,
     /// The same for two fingers.
@@ -155,6 +170,8 @@ pub struct Worker {
     ended: Instant,
     moved: Instant,
     pressed: Vec<(Button, Instant)>,
+    /// The switch was moved to silent. That lasts as long as the connection.
+    silent: bool,
 }
 
 /// Whether these keys write something: a letter, a digit or a sign, or Shift, which goes ahead of them.
@@ -176,13 +193,14 @@ fn millis(ms: u64) -> Duration {
 }
 
 impl Worker {
-    pub fn new(phone: Phone, clipboard: Arc<Clipboard>, events: Events, flags: Arc<Flags>, heard: watch::Receiver<Heard>)
-        -> Self {
+    pub fn new(phone: Phone, clipboard: Arc<Clipboard>, events: Events, flags: Arc<Flags>, heard: watch::Receiver<Heard>,
+        doubt: Arc<Notify>) -> Self {
         let long_ago = Instant::now() - Duration::from_secs(1);
         Worker {
-            phone, clipboard, events, flags, heard, universal: None, buttons: None, keyboard: None, contact: None,
+            phone, clipboard, events, flags, heard, doubt, universal: None, buttons: None, keyboard: None, contact: None,
             since: 0, want: String::new(), stuck: None,
             fingers: None, began: long_ago, ended: long_ago, moved: long_ago, pressed: Vec::new(),
+            silent: false,
         }
     }
 
@@ -243,6 +261,7 @@ impl Worker {
     fn forget(&mut self) {
         (self.universal, self.buttons, self.keyboard, self.contact, self.fingers) = (None, None, None, None, None);
         self.pressed.clear();
+        self.silent = false;
     }
 
     async fn open(&mut self) -> Res<()> {
@@ -459,8 +478,12 @@ impl Worker {
     /// Brings the phone to the language of Windows, when it has that one. After so many tries without an answer there
     /// is no field to write in.
     async fn speak(&mut self, tries: usize) -> Res<()> {
-        let count = self.heard.borrow().count;
-        if self.want.is_empty() || !self.heard.borrow().open || self.stuck == Some(count) {
+        let now = |heard: &watch::Receiver<Heard>| { let h = heard.borrow(); (h.count, h.opened) };
+        if self.want.is_empty() || self.heard.borrow().opened == 0 || self.stuck == Some(now(&self.heard)) {
+            return Ok(());
+        }
+        if !self.heard.borrow().open && !language::anew(&mut self.heard, &self.doubt).await {
+            self.stuck = Some(now(&self.heard));
             return Ok(());
         }
         if self.keyboard.is_none() {
@@ -469,8 +492,8 @@ impl Worker {
         if self.spoken().as_ref() == Some(&self.want) {
             return Ok(());
         }
-        let (mut way, mut silent) = (String::new(), 0);
-        for times in [1, 1, 2, 2, 1] {
+        let (mut way, mut silent, mut doubted) = (String::new(), 0, false);
+        for times in [1, 1, 2, 2, 1, 1] {
             let now = self.step(times).await?;
             way += &format!(" {}", now.as_deref().unwrap_or("-"));
             if now.as_ref() == Some(&self.want) {
@@ -478,13 +501,16 @@ impl Worker {
                 return Ok(());
             }
             silent = if now.is_none() { silent + 1 } else { 0 };
+            if silent > 0 && !std::mem::replace(&mut doubted, true) && language::anew(&mut self.heard, &self.doubt).await {
+                (way, silent) = (way + " new process", 0);
+            }
             if silent == tries {
                 break;
             }
         }
         crate::log!("language", "{}:{way}, given up", self.want);
         // The first letter is worth another try.
-        self.stuck = (tries > 2).then(|| self.heard.borrow().count);
+        self.stuck = (tries > 2).then(|| now(&self.heard));
         Ok(())
     }
 
@@ -610,11 +636,19 @@ impl Worker {
     }
 
     async fn button(&mut self, button: Button, press: Press) -> Res<()> {
-        const CONSUMER: u64 = 0x0C;
         self.open().await?;
         let client = self.buttons.as_mut().expect("opened above");
+        let (page, code) = button.code();
+        if button == Button::Ring {
+            // It has two places instead of being pressed and let go: up is silent.
+            if press != Press::Up {
+                client.send_button(page, code, if self.silent { ButtonState::Down } else { ButtonState::Up }).await?;
+                self.silent = !self.silent;
+            }
+            return Ok(());
+        }
         if press != Press::Up {
-            client.send_button(CONSUMER, button.code(), ButtonState::Down).await?;
+            client.send_button(page, code, ButtonState::Down).await?;
             self.pressed.push((button, Instant::now()));
         }
         if press == Press::Click {
@@ -622,9 +656,9 @@ impl Worker {
         }
         if press != Press::Down {
             if let Some(i) = self.pressed.iter().position(|(b, _)| *b == button) {
-                exactly(self.pressed.remove(i).1 + HOLD).await;
+                exactly(self.pressed.remove(i).1 + button.hold()).await;
             }
-            client.send_button(CONSUMER, button.code(), ButtonState::Up).await?;
+            client.send_button(page, code, ButtonState::Up).await?;
         }
         Ok(())
     }

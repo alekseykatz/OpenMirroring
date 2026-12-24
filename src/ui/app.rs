@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
     MONITORINFO, MonitorFromPoint, RGN_OR, SetWindowRgn, ValidateRect,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardSequenceNumber};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
@@ -20,7 +20,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, ReleaseCapture, SetCapture, ToUnicodeEx,
 };
-use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, PCWSTR, Result, w};
 
@@ -30,10 +30,13 @@ use super::drag::{self, Ghost};
 use super::menu::{Item, Menu, Tip};
 use super::motion::{self, Entry, Heat, Layer, soft};
 use super::paint::{Align, Colour, Kit, Painter, Rect, rect, rgb};
+use super::phones::{self, Side};
 use super::reader;
 use super::receive::{self, Drag};
 use super::screens::{self, Links, Look, Screen};
 use super::search::{Search, Shelf};
+use super::cover;
+use super::desktop;
 use super::shrink::Shrinker;
 use super::surface::{self, Surface};
 use super::tile;
@@ -53,6 +56,8 @@ use crate::net::hid::{Button, Command, Press as Way};
 use crate::net::pair::{self, Stage};
 use crate::net::session::{Event, NO_PAIR, Outputs, Session};
 use crate::net::tools::{Job, Outcome};
+use crate::net::update;
+use crate::remove;
 use crate::shortcuts::{self, Held};
 
 pub const CLASS: PCWSTR = w!("OpenMirroringWindow");
@@ -66,16 +71,15 @@ const PAD: f32 = BAR + 22.0;
 const MIN_LONG: f32 = 420.0;
 /// The shape of the phone until a real picture arrives.
 const PORTRAIT: (u32, u32) = (1206, 2622);
+/// The radius of its corners as a share of the short side.
+const ROUND: f32 = 62.0 / 402.0;
 /// The buttons on the island are small, so that the name of the phone has room.
 const TOOL_W: f32 = 24.0;
 const CAPTION_W: f32 = 27.0;
-const MORPH: f32 = 0.42;
+const MORPH: f32 = 0.5;
 const FADE: f32 = 0.22;
 /// How long the background of the first screen grows.
 const GROW: f32 = 0.7;
-/// The keys on the sides: where they begin and how long they are, as shares of the height.
-const SIDES: [(Button, f32, f32); 4] = [(Button::Mute, 0.155, 0.04), (Button::VolumeUp, 0.23, 0.075),
-                                        (Button::VolumeDown, 0.325, 0.075), (Button::Lock, 0.26, 0.12)];
 
 const NEWS: u32 = WM_APP + 1;
 const TICK: usize = 1;
@@ -102,6 +106,11 @@ enum News {
     /// What is on the clipboard of Windows, by its number there. None when it is not for the phone.
     Board(u32, u32, Option<Clip>),
     Record(u32, Told),
+    /// The newest version of this program, None when it could not be asked for. True when the user has asked.
+    Update(bool, Option<String>),
+    /// How much of the newer version is here, in percent, and where it is when it has taken the place of this one.
+    Loaded(u32),
+    Installed(Option<PathBuf>),
     /// Where the menu of the app has its "Copy".
     Entry(u32, Option<(f64, f64)>),
     /// The words on the screen, or what to say instead.
@@ -146,6 +155,8 @@ enum Shape {
 /// What was on the screen before, for the soft change.
 enum Old {
     Picture(ID2D1ImageSource, Picture),
+    /// Already as small as the window showed it, and how it is turned.
+    Small(ID2D1Bitmap1, i32),
     Still(ID2D1Bitmap1),
 }
 
@@ -195,9 +206,47 @@ enum Step {
 /// A file is held on the phone until its menu opens; "Copy" is there.
 struct Hold {
     place: (f64, f64),
+    /// The finger is on the screen. Before that the screen has to come to rest.
+    down: bool,
     /// When to look for the menu; None while the words are being read.
     look: Option<Instant>,
+    /// How often it was looked for, 0 when the menu is not needed so far.
     tries: u32,
+    /// Since when it is held, or since when that is wanted.
+    since: Instant,
+    /// The screen without the menu.
+    before: Option<Arc<Pixels>>,
+    /// When the screen was looked at, and where "Copy" was the time before.
+    looked: Option<Instant>,
+    found: Option<(f64, f64)>,
+}
+
+/// The finger that was led back is off the screen by now, and nothing moves there any more when no picture has come for
+/// so long. The last one is the longest time to wait for that.
+const LIFTED: Duration = Duration::from_millis(320);
+const QUIET: Duration = Duration::from_millis(100);
+const RESTED: Duration = Duration::from_millis(700);
+/// The menu opens while the finger still holds. It is looked for from here on.
+const LOOK: Duration = Duration::from_millis(560);
+/// Until now the screen may still be without a menu, and one that is there may still grow.
+const OPENING: Duration = Duration::from_millis(1000);
+/// By now the menu has stopped growing.
+const SETTLED: Duration = Duration::from_millis(1400);
+/// No menu will come any more.
+const NO_MENU: Duration = Duration::from_millis(2900);
+/// So much of the screen looks different at least when a menu is open.
+const OPENED: f32 = 0.05;
+
+const TAKING: &str = "Беру с iPhone…";
+const SENDING: &str = "Отправляю на iPhone…";
+const LOADING: &str = "Скачиваю обновление…";
+
+/// Between two pictures while nobody can see the window: the previews of Windows still show them.
+const GLIMPSE: Duration = Duration::from_millis(500);
+
+/// A sentence without the numbers at its end.
+fn words_of(text: &str) -> &str {
+    text.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_whitespace() || c == '%')
 }
 
 /// Words are to be copied from the screen: the two corners that the mouse has given, in shares of the screen.
@@ -255,7 +304,10 @@ struct Show {
 /// Where the mouse was let go before the files were here.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Released {
-    Desktop,
+    /// At this place on the screen.
+    Desktop((i32, i32)),
+    /// Over a window of Explorer, which is being asked for its folder.
+    Folder,
     Elsewhere,
     /// Back over the window: the user has changed their mind.
     Here,
@@ -340,6 +392,11 @@ pub struct App {
     from: (f32, f32),
     to: (f32, f32),
     morph: Option<Instant>,
+    /// The movement begins with the first picture of it.
+    starts: bool,
+    /// The corners of the screen in the last picture that was drawn, and when the movement began.
+    shown: [f32; 4],
+    bent: [f32; 4],
     full: bool,
     region: Vec<RECT>,
 
@@ -362,6 +419,8 @@ pub struct App {
     ghost: Option<Ghost>,
     /// Files are on their way; the inner value once the mouse was let go.
     grab: Option<Option<Released>>,
+    /// The folder over which the mouse was let go, as soon as Explorer has told it.
+    folder: Option<Receiver<PathBuf>>,
     /// Files to be dragged out as soon as nothing else is being done.
     carry: Option<Vec<PathBuf>>,
     /// Files are held over the window.
@@ -383,6 +442,8 @@ pub struct App {
     placed: bool,
     kept: Option<Kept>,
     shrinker: Shrinker,
+    /// The card did not want to draw into the window without Direct2D.
+    roundabout: Cell<bool>,
     /// The picture in the size of the window, not turned.
     small: Option<(ID2D1Bitmap1, (u32, u32))>,
 
@@ -393,11 +454,30 @@ pub struct App {
     search: Option<Search>,
     shelf: Shelf,
     pub quit: bool,
+
+    /// When the last picture came.
+    shown_at: Instant,
+    /// Other windows hide this one completely. When to look at that again, and when to draw a picture all the same.
+    covered: bool,
+    cover_at: Instant,
+    glimpse: Instant,
+    /// When to think of a newer version, and the one that was found but not told yet.
+    update_at: Option<Instant>,
+    /// The version the user was told of, whether it is being downloaded, and the program that is started after this one.
+    offered: Option<String>,
+    loading: bool,
+    next: Option<PathBuf>,
+    restart: bool,
+    /// The user wants no program any more.
+    remove: bool,
+    newer: Option<String>,
 }
 
 /// What stays the same while only new pictures of the phone come, and where it belongs.
 struct Kept {
     since: Instant,
+    /// How often the whole window was drawn with it.
+    drawn: u32,
     shape: Option<ID2D1Geometry>,
     /// The body with its shadow.
     under: Option<(ID2D1Bitmap1, Rect)>,
@@ -449,13 +529,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, message, w, l) })
 }
 
-/// Screen corner radius for a picture of this size. Phones with a home button have nearly square corners.
-fn corner_radius(w: f32, h: f32) -> f32 {
-    let (short, long) = (w.min(h), w.max(h));
-    short * if short / long < 0.55 { 0.16 } else { 0.025 }
-}
-
-fn monitor_of(point: (f32, f32), nearest: bool) -> Option<(RECT, RECT)> {
+pub(super) fn monitor_of(point: (f32, f32), nearest: bool) -> Option<(RECT, RECT)> {
     let flags = if nearest { MONITOR_DEFAULTTONEAREST } else { MONITOR_DEFAULTTONULL };
     let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
@@ -486,7 +560,7 @@ fn cursor() -> (i32, i32) {
     (p.x, p.y)
 }
 
-fn known_folder(id: &GUID) -> PathBuf {
+pub(crate) fn known_folder(id: &GUID) -> PathBuf {
     let folder = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok().map(|path| {
         let text = unsafe { path.to_string() }.unwrap_or_default();
         unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const _)) };
@@ -495,8 +569,18 @@ fn known_folder(id: &GUID) -> PathBuf {
     folder.filter(|p| p.is_absolute()).unwrap_or_else(crate::paths::data_dir)
 }
 
+/// Where the films go.
 pub fn records_folder() -> PathBuf {
+    known_folder(&FOLDERID_Videos).join("OpenMirroring")
+}
+
+/// Where files from the phone go when they were dropped at no other place.
+pub fn files_folder() -> PathBuf {
     known_folder(&FOLDERID_Pictures).join("OpenMirroring")
+}
+
+fn is_film(file: &Path) -> bool {
+    file.extension().is_some_and(|ending| ["mov", "mp4", "m4v"].iter().any(|film| ending.eq_ignore_ascii_case(film)))
 }
 
 /// Where files from the phone wait until they are dropped somewhere.
@@ -504,15 +588,53 @@ fn waiting_folder() -> PathBuf {
     crate::paths::data_dir().join("drag")
 }
 
-/// Moves files into a folder without replacing anything there. True when all of them have arrived.
-fn put_away(files: &[PathBuf], folder: &Path) -> bool {
+/// Moves files into a folder without replacing anything there. Returns where they are now, when all of them have arrived.
+fn put_away(files: &[PathBuf], folder: &Path) -> Option<Vec<PathBuf>> {
     let _ = std::fs::create_dir_all(folder);
     let part = |name: Option<&std::ffi::OsStr>| name.unwrap_or_default().to_string_lossy().into_owned();
-    files.iter().all(|file| {
+    // One that cannot be moved does not keep the others here.
+    let moved: Vec<Option<PathBuf>> = files.iter().map(|file| {
         let target = grab::free(folder, &part(file.file_stem()), &part(file.extension()));
-        std::fs::rename(file, &target).is_ok()
-            || std::fs::copy(file, &target).is_ok_and(|_| std::fs::remove_file(file).is_ok())
-    })
+        let done = std::fs::rename(file, &target).is_ok()
+            || std::fs::copy(file, &target).is_ok_and(|_| std::fs::remove_file(file).is_ok());
+        done.then_some(target)
+    }).collect();
+    moved.into_iter().collect()
+}
+
+/// The files lie on the desktop where the mouse was let go.
+fn put_on_desktop(files: &[PathBuf], at: (i32, i32)) -> bool {
+    let Some(files) = put_away(files, &known_folder(&FOLDERID_Desktop)) else { return false };
+    arrange(files, at);
+    true
+}
+
+/// Windows has to show the files first, so this happens beside everything else.
+fn arrange(files: Vec<PathBuf>, at: (i32, i32)) {
+    std::thread::spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if let Err(error) = desktop::arrange(&files, at) {
+            log!("grab", "Windows has chosen the place on the desktop: {:08x}", error.code().0);
+        }
+    });
+}
+
+/// What is left of a picture without its corners: upper left, upper right, lower right, lower left. None when they are
+/// too large for it.
+fn beside(whole: RECT, corners: &[RECT; 4]) -> Option<Vec<RECT>> {
+    let [a, b, c, d] = corners;
+    let (upper, lower) = (a.bottom.max(b.bottom), c.top.min(d.top));
+    if upper > lower || a.right > b.left || d.right > c.left {
+        return None;
+    }
+    let part = |left, top, right, bottom| RECT { left, top, right, bottom };
+    let mut rest = vec![
+        part(a.right, whole.top, b.left, upper), part(whole.left, a.bottom, a.right, upper), part(b.left, b.bottom, whole.right, upper),
+        part(whole.left, upper, whole.right, lower),
+        part(d.right, lower, c.left, whole.bottom), part(whole.left, lower, d.right, d.top), part(c.left, lower, whole.right, c.top),
+    ];
+    rest.retain(|r| r.left < r.right && r.top < r.bottom);
+    Some(rest)
 }
 
 /// The share of the screen that looks different, without the clock at the top.
@@ -532,11 +654,33 @@ fn differs(a: &Pixels, b: &Pixels) -> f32 {
     other as f32 / all.max(1) as f32
 }
 
+/// The window at this place, and what kind of window it is.
+fn window_at(at: (i32, i32)) -> (HWND, String) {
+    let window = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT) };
+    let mut name = [0u16; 32];
+    let length = unsafe { GetClassNameW(window, &mut name) };
+    (window, String::from_utf16_lossy(&name[..length as usize]))
+}
+
 /// Whether the desktop itself is at this place, not a window.
 fn on_desktop(at: (i32, i32)) -> bool {
-    let mut name = [0u16; 32];
-    let length = unsafe { GetClassNameW(GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT), &mut name) };
-    matches!(String::from_utf16_lossy(&name[..length as usize]).as_str(), "Progman" | "WorkerW")
+    matches!(window_at(at).1.as_str(), "Progman" | "WorkerW")
+}
+
+/// Asks the window of Explorer at this place for its folder, None when there is another window. The answer takes a moment.
+fn folder_under(at: (i32, i32)) -> Option<Receiver<PathBuf>> {
+    let (window, kind) = window_at(at);
+    if !matches!(kind.as_str(), "CabinetWClass" | "ExploreWClass") {
+        return None;
+    }
+    let ((tell, answer), window) = (channel(), window.0 as usize);
+    std::thread::spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if let Some(folder) = desktop::folder_of(HWND(window as *mut _)) {
+            let _ = tell.send(folder);
+        }
+    });
+    Some(answer)
 }
 
 pub fn register() {
@@ -551,8 +695,8 @@ pub fn register() {
     }
 }
 
-/// Shows the window and stays here until it is closed.
-pub fn run(config: Config) -> Result<()> {
+/// Shows the window and stays here until it is closed. Says so when it was started by an update.
+pub fn run(config: Config, updated: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Dragging needs more than CoInitialize.
@@ -584,6 +728,10 @@ pub fn run(config: Config) -> Result<()> {
         if let Some(app) = slot.borrow_mut().as_mut() {
             app.apply_on_top();
             app.start();
+            if updated {
+                app.say_updated();
+            }
+            app.update_at = Some(Instant::now() + Duration::from_secs(8));
         }
     });
     let mut message = MSG::default();
@@ -604,9 +752,16 @@ pub fn run(config: Config) -> Result<()> {
         if let Some((window, files)) = carry {
             DRAGGING.set(true);
             let _ = unsafe { ReleaseCapture() };
+            // Where they will be, if they are let go on the desktop and nothing is called like that there.
+            let folder = known_folder(&FOLDERID_Desktop);
+            let there = files.iter().filter_map(|file| Some(folder.join(file.file_name()?))).filter(|file| !file.exists()).collect();
             // Comes back when the mouse is let go. Until then Windows calls the window by itself.
             let taken = drag::carry(window, &files);
             DRAGGING.set(false);
+            let at = cursor();
+            if taken.as_ref().is_ok_and(|taken| *taken) && on_desktop(at) {
+                arrange(there, at);
+            }
             log!("drag", "{}", taken.map_or_else(|e| format!("failed: {:08x}", e.code().0), |t| format!("taken: {t}")));
             APP.with(|slot| {
                 if let Some(app) = slot.borrow_mut().as_mut() {
@@ -620,10 +775,20 @@ pub fn run(config: Config) -> Result<()> {
         }
     }
     receive::stop(main);
-    if let Some(app) = APP.with(|slot| slot.borrow_mut().take()) {
+    let (next, removed) = APP.with(|slot| slot.borrow_mut().take()).map_or((None, false), |mut app| {
+        let (next, removed) = (app.next.take().filter(|_| app.restart), app.remove);
+        if removed {
+            remove::close_firewall(app.main);
+        }
         app.close();
-    }
+        (next, removed)
+    });
     let _ = std::fs::remove_dir_all(waiting_folder());
+    if removed {
+        remove::start();
+    } else if let Some(program) = next {
+        update::start(&program);
+    }
     Ok(())
 }
 
@@ -655,7 +820,7 @@ impl App {
             record_number: 0, finishing: Vec::new(), retry: None, live_at: now, front: String::new(), paste: None,
             dropped: None, hold: None, pick: None, clock: None,
             scale: surface::scale(main), centre, monitor, area, window: RECT::default(), long: config.number("scale") as f32,
-            from: (1.0, 1.0), to: (1.0, 1.0), morph: None, full: false, region: Vec::new(), bar_from: 1.0, bar_goal: 1.0,
+            from: (1.0, 1.0), to: (1.0, 1.0), morph: None, starts: false, shown: [ROUND; 4], bent: [ROUND; 4], full: false, region: Vec::new(), bar_from: 1.0, bar_goal: 1.0,
             bar_since: now, bar_until: now + Duration::from_secs(4), hover: None, link_hover: None, side_hover: None, side_down: None,
             show: Show {
                 entered: motion::now(), ground: motion::now(), search: Layer::new(), question: Layer::new(), toast: Layer::new(),
@@ -663,8 +828,10 @@ impl App {
             },
             press: Press::None, outside: None, grab: None, carry: None, over: false, giving: false,
             touched: Instant::now(), before: None, ghost: None, shape: Shape::Arrow, cursor: (cursor(), now), toast: None, question: None, confirmed: None,
-            drop_record: false, born: now, active: false, dirty: true, fresh: false, placed: true, kept: None, shrinker: Shrinker::default(), small: None, menu: None, menu_pressed: false, tip: None,
+            drop_record: false, born: now, active: false, dirty: true, fresh: false, placed: true, kept: None, shrinker: Shrinker::default(), roundabout: Cell::new(false), small: None, menu: None, menu_pressed: false, tip: None,
             tip_shown_at: None, search: None, shelf: Shelf::default(), quit: false,
+            shown_at: now, covered: false, cover_at: now, glimpse: now, update_at: None, newer: None, folder: None,
+            offered: None, loading: false, next: None, restart: false, remove: false,
             kit, config,
         };
         if app.long < MIN_LONG {
@@ -745,7 +912,7 @@ impl App {
     }
 
     fn morph_share(&self) -> f32 {
-        self.morph.map_or(1.0, |t| soft(motion::since(t) / MORPH))
+        self.morph.map_or(1.0, |t| motion::heavy(motion::since(t) / MORPH))
     }
 
     fn size(&self) -> (f32, f32) {
@@ -756,7 +923,8 @@ impl App {
     fn start_morph(&mut self) {
         self.from = self.size();
         self.to = self.wanted_size();
-        self.morph = Some(motion::now());
+        self.bent = self.shown;
+        (self.morph, self.starts) = (Some(motion::now()), true);
         self.dirty = true;
     }
 
@@ -809,7 +977,10 @@ impl App {
 
     /// The picture of the phone, on whole pixels.
     fn screen_rect(&self) -> Rect {
-        let (mut w, mut h) = self.size();
+        self.screen_of(self.size())
+    }
+
+    fn screen_of(&self, (mut w, mut h): (f32, f32)) -> Rect {
         let mut c = self.local((self.centre.0 as i32, self.centre.1 as i32));
         if self.full {
             let view = self.view();
@@ -831,7 +1002,11 @@ impl App {
             let w = (view.w - 20.0).min(460.0);
             return rect((view.w - w) / 2.0, 14.0, w, BAR);
         }
-        let body = self.body_rect();
+        self.bar_over(self.body_rect())
+    }
+
+    fn bar_over(&self, body: Rect) -> Rect {
+        let view = self.view();
         let w = body.w.max(320.0).min(view.w - 4.0);
         // Near the upper edge of the screen the island slides over the phone.
         let top = (self.area.top - self.window.top) as f32 / self.scale + 4.0;
@@ -872,26 +1047,69 @@ impl App {
         out
     }
 
+    /// The phone, as it looks with the picture that it sends.
+    fn phone(&self) -> phones::Look {
+        phones::find(self.config.text("model"), self.source)
+    }
+
+    /// How many quarters the phone is turned to the right.
+    fn quarters(&self) -> usize {
+        let angle = self.input.rotation.rem_euclid(360);
+        // When the angle does not go with the shape, the picture of the upright phone is a wide one.
+        let upright = if (self.source.0 > self.source.1) == (angle % 180 == 0) { 90 } else { 0 };
+        ((angle + upright) / 90 % 4) as usize
+    }
+
+    /// The corners of the screen as shares of its short side, from the upper left one on, clockwise.
+    fn shares(&self) -> [f32; 4] {
+        let mut goal = self.phone().corners;
+        if matches!(self.state, State::Video | State::Locked) {
+            goal.rotate_right(self.quarters());
+        } else {
+            // The screens of the program itself are tall ones, with the same corners everywhere.
+            let most = goal.into_iter().fold(0.0, f32::max);
+            goal = [if most > 0.05 { most } else { ROUND }; 4];
+        }
+        let share = self.morph_share();
+        if share < 1.0 { std::array::from_fn(|i| self.bent[i] + (goal[i] - self.bent[i]) * share) } else { goal }
+    }
+
+    /// The radii of the corners of the screen in this place.
+    fn corners(&self, r: Rect) -> [f32; 4] {
+        self.shares().map(|share| share * r.w.min(r.h))
+    }
+
+    /// The largest of them, on the outside of the body.
+    fn body_radius(&self) -> f32 {
+        self.corners(self.screen_rect()).into_iter().fold(0.0, f32::max) + BEZEL
+    }
+
     fn sides(&self) -> Vec<(Button, Rect)> {
         let shown = self.config.flag("frame") && self.config.flag("sides");
         if self.full || !shown || !matches!(self.state, State::Video | State::Locked) {
             return Vec::new();
         }
-        let r = self.body_rect();
-        let mut angle = self.input.rotation.rem_euclid(360);
-        if r.w > r.h && angle % 180 == 0 {
-            angle = 90;
-        }
-        let (w, h) = (r.w.min(r.h), r.w.max(r.h));
+        // Beside the screen, because the phone has its keys there and marks them there itself.
+        let (r, quarters) = (self.screen_rect(), self.quarters());
+        // Upright. While the window changes its shape it may still be a wide one here.
+        let (w, h) = if quarters % 2 == 0 { (r.w, r.h) } else { (r.h, r.w) };
         let (cx, cy) = r.centre();
-        SIDES.iter().map(|(button, from, length)| {
-            let x = if *button == Button::Lock { w / 2.0 - 2.5 } else { -w / 2.0 - 3.5 };
-            let (mut a, mut b) = ((x, (from - 0.5) * h), (x + 6.0, (from - 0.5 + length) * h));
-            for _ in 0..angle / 90 {
+        // They stand out of the body, which covers their inner part.
+        const THICK: f32 = 6.0;
+        const OUT: f32 = BEZEL + 3.5;
+        self.phone().keys.iter().map(|key| {
+            let part = |long: f32| ((key.middle - key.half - 0.5) * long, (key.middle + key.half - 0.5) * long);
+            let ((left, right), (top, bottom)) = match key.side {
+                Side::Left => ((-w / 2.0 - OUT, -w / 2.0 - OUT + THICK), part(h)),
+                Side::Right => ((w / 2.0 + OUT - THICK, w / 2.0 + OUT), part(h)),
+                Side::Top => (part(w), (-h / 2.0 - OUT, -h / 2.0 - OUT + THICK)),
+            };
+            let (mut a, mut b) = ((left, top), (right, bottom));
+            for _ in 0..quarters {
                 (a, b) = ((-a.1, a.0), (-b.1, b.0));
             }
             let (x, y) = (a.0.min(b.0), a.1.min(b.1));
-            (*button, rect(cx + x, cy + y, (a.0 - b.0).abs(), (a.1 - b.1).abs()))
+            (key.button, rect(cx + x, cy + y, (a.0 - b.0).abs(), (a.1 - b.1).abs()))
         }).collect()
     }
 
@@ -923,9 +1141,8 @@ impl App {
         if video && !self.config.flag("frame") {
             return art::edge(self.screen_rect(), 0.0, 4.0, pos);
         }
-        let (w, h) = self.size();
         // The picture itself belongs to the phone.
-        art::edge(self.body_rect(), corner_radius(w, h) + BEZEL, if video { BEZEL } else { BEZEL + 2.0 }, pos)
+        art::edge(self.body_rect(), self.body_radius(), if video { BEZEL } else { BEZEL + 2.0 }, pos)
     }
 
     fn controls(&self) -> bool {
@@ -972,7 +1189,7 @@ impl App {
     fn follow(&mut self) -> bool {
         let show = &mut self.show;
         if let (Some(new), Some((old, _))) = (&self.toast, show.toast.shown())
-            && new.text != old.text
+            && words_of(&new.text) != words_of(&old.text)
         {
             show.toast.again();
         }
@@ -1003,19 +1220,27 @@ impl App {
             return false;
         }
         let mut moving = false;
-        if unsafe { IsIconic(self.main) }.as_bool() {
+        let away = unsafe { IsIconic(self.main) }.as_bool() || self.covered && Instant::now() < self.glimpse;
+        if away {
             (self.dirty, self.fresh) = (false, false);
         }
+        if let Some(player) = &self.player {
+            // Whoever looks for something on the screen needs its pictures.
+            player.sleep(away && self.state == State::Video && self.hold.is_none() && self.paste.is_none());
+        }
         if self.dirty || self.fresh {
-            if self.placed {
-                self.shape_window();
+            if std::mem::take(&mut self.starts) {
+                // Everything that takes time is ready before the first step.
+                self.shrink(None);
+                self.morph = self.morph.map(|_| motion::now());
             }
-            moving = self.morph.is_some_and(|t| motion::since(t) < MORPH)
-                || self.bar_from != self.bar_goal && motion::since(self.bar_since) < FADE;
+            moving = self.morph.is_some_and(|t| motion::since(t) < MORPH);
             if !moving {
-                self.morph = None;
-                self.from = self.to;
-                self.old = None;
+                (self.morph, self.old, self.from) = (None, None, self.to);
+            }
+            if self.bar_from != self.bar_goal && motion::since(self.bar_since) < FADE {
+                moving = true;
+            } else {
                 self.bar_from = self.bar_goal;
             }
             moving |= self.follow();
@@ -1024,22 +1249,60 @@ impl App {
             } else if self.kept.as_ref().is_none_or(|kept| kept.since.elapsed() > KEPT) {
                 self.kept = Some(self.keep());
             }
-            self.shrink();
+            let part = self.part().filter(|_| self.placed);
+            let straight = part.and_then(|(part, rotation)| self.straight(part, rotation));
+            self.shrink(straight.as_ref().map(|(corners, _)| corners.as_slice()));
+            let outline = self.outline();
+            if self.placed {
+                self.widen(&outline);
+            }
             if let Some(mut surface) = self.surface.take() {
-                let result = if self.placed {
+                let small = self.small.as_ref().map(|(small, _)| small.clone());
+                let result = if let Some(((part, rotation), small)) = part.zip(small) {
+                    let mut shrinker = std::mem::take(&mut self.shrinker);
+                    let done = straight.is_some_and(|(corners, rest)| {
+                        let place = (part.left, part.top);
+                        let draw = (!corners.is_empty()).then_some(|p: &Painter| self.paint_part(p, &small, rotation, true));
+                        let done = surface.draw_straight(&self.kit, self.scale, part, draw,
+                            |window| shrinker.straight(&self.kit, window, place, &rest));
+                        if let Err(error) = &done {
+                            log!("window", "pictures take the way through Direct2D: {:08x}", error.code().0);
+                            self.roundabout.set(true);
+                            shrinker.complete(&self.kit);
+                        }
+                        done.is_ok()
+                    });
+                    self.shrinker = shrinker;
+                    if done { Ok(()) } else {
+                        surface.draw_part(&self.kit, self.scale, false, Some(part), |p| self.paint_part(p, &small, rotation, false))
+                    }
+                } else if self.placed {
+                    if let Some(kept) = &mut self.kept {
+                        kept.drawn += 1;
+                    }
                     surface.draw(&self.kit, self.scale, moving, |p| self.paint(p))
                 } else {
                     self.placed = true;
                     let w = self.window;
                     let size = ((w.right - w.left).max(1) as u32, (w.bottom - w.top).max(1) as u32);
-                    surface.prepare(&self.kit, self.scale, size, |p| self.paint(p)).and_then(|next| surface.change(next, || {
+                    let next = surface.prepare(&self.kit, self.scale, size, |p| self.paint(p));
+                    self.kept = None;
+                    next.and_then(|next| surface.change(next, || {
                         surface::place(self.main, w);
-                        self.shape_window();
+                        self.cut(outline.clone());
                     }))
                 };
-                self.surface = Some(surface);                self.check(result);
+                self.surface = Some(surface);
+                self.check(result);
             }
+            if self.morph.is_none() && self.region != outline {
+                // The larger picture must be gone first.
+                surface::shown();
+                self.cut(outline);
+            }
+            self.shown = self.shares();
             (self.dirty, self.fresh) = (moving, false);
+            self.glimpse = Instant::now() + GLIMPSE;
         }
         if let Some(menu) = &mut self.menu {
             moving |= menu.frame(&self.kit, !moving);
@@ -1055,20 +1318,29 @@ impl App {
         }
     }
 
-    /// Makes the picture as small as the window shows it, once for every picture.
-    fn shrink(&mut self) {
-        let still = self.state == State::Video && self.morph.is_none();
-        let Some(picture) = self.picture.as_ref().filter(|_| still) else {
+    /// Makes the picture as small as the window shows it, once for every picture. When the most of it goes straight into
+    /// the window, only these places.
+    fn shrink(&mut self, only: Option<&[RECT]>) {
+        let Some(picture) = self.picture.as_ref().filter(|_| self.state == State::Video) else {
             self.small = None;
             return;
         };
-        let r = self.screen_rect();
+        // While the shape changes, in the size at the end of it.
+        let r = self.screen_of(if self.morph.is_some() { self.to } else { self.size() });
         let mut size = ((r.w * self.scale).round() as u32, (r.h * self.scale).round() as u32);
         if picture.rotation % 180 != 0 {
             size = (size.1, size.0);
         }
         if self.small.as_ref().is_none_or(|(_, have)| *have != size) {
-            self.small = self.shrinker.run(&self.kit, picture, size).map(|image| (image, size));
+            self.small = self.shrinker.run(&self.kit, picture, size, only).map(|image| (image, size));
+            if self.small.is_none() {
+                self.image = self.kit.source(picture);
+            }
+            if self.shrinker.refused && let Some(player) = &self.player {
+                player.stop_lending();
+            }
+        } else {
+            self.shrinker.complete(&self.kit);
         }
     }
 
@@ -1094,8 +1366,8 @@ impl App {
             }
         })).flatten();
         Kept {
-            since: Instant::now(),
-            shape: framed.then(|| self.kit.squircle(screen, corner_radius(screen.w, screen.h))),
+            since: Instant::now(), drawn: 0,
+            shape: framed.then(|| self.kit.rounded(screen, self.corners(screen))),
             island: island && under.is_some(),
             over: if shown && !island { still(bar, &|p| self.paint_bar(p)) } else { None },
             under,
@@ -1126,23 +1398,41 @@ impl App {
         }
     }
 
-    /// Clicks beside the phone go to what is behind the window.
-    fn shape_window(&mut self) {
+    /// Clicks beside the phone go to what is behind the window. While it changes its shape, this is the room for all of
+    /// the movement. Nothing means the whole window.
+    fn outline(&self) -> Vec<RECT> {
+        if self.full || self.resizing() {
+            return Vec::new();
+        }
+        let framed = self.config.flag("frame") || self.state != State::Video;
+        let bar = self.bar_goal > 0.0 || self.bar() > 0.01;
         let mut parts = Vec::new();
-        if !self.full && !self.resizing() {
-            let mut add = |r: Rect| {
-                let px = |v: f32| (v * self.scale).round() as i32;
-                parts.push(RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) });
-            };
-            if self.config.flag("frame") || self.state != State::Video {
-                add(self.body_rect().grown(26.0).moved(0.0, 7.0).united(&self.body_rect().grown(9.0)));
-            } else {
-                add(self.screen_rect().grown(9.0));
-            }
-            if self.bar_goal > 0.0 || self.bar() > 0.01 {
-                add(self.bar_rect().grown(17.0));
+        for size in if self.morph.is_some() { vec![self.from, self.to] } else { vec![self.size()] } {
+            let screen = self.screen_of(size);
+            let body = screen.grown(BEZEL);
+            parts.push(if framed { body.grown(26.0).moved(0.0, 7.0).united(&body.grown(9.0)) } else { screen.grown(9.0) });
+            if bar {
+                parts.push(self.bar_over(body).grown(17.0));
             }
         }
+        if self.morph.is_some() {
+            parts = parts.into_iter().reduce(|all, part| all.united(&part)).into_iter().collect();
+        }
+        let px = |v: f32| (v * self.scale).round() as i32;
+        parts.into_iter().map(|r| RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }).collect()
+    }
+
+    /// Makes room for the next picture, while the one before is still shown in full.
+    fn widen(&mut self, outline: &[RECT]) {
+        let inside = |a: &RECT, b: &RECT| a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom;
+        if self.region.is_empty() || !outline.is_empty() && outline.iter().all(|a| self.region.iter().any(|b| inside(a, b))) {
+            return;
+        }
+        let both = if outline.is_empty() { Vec::new() } else { self.region.iter().chain(outline).copied().collect() };
+        self.cut(both);
+    }
+
+    fn cut(&mut self, parts: Vec<RECT>) {
         if parts == self.region {
             return;
         }
@@ -1158,16 +1448,85 @@ impl App {
         self.region = parts;
     }
 
+    /// Whether nothing lies over the picture of the phone.
+    fn alone(&self) -> bool {
+        let show = &self.show;
+        self.state == State::Video && self.morph.is_none() && self.old.is_none() && show.search.shown().is_none()
+            && show.pick.shown().is_none() && show.question.shown().is_none() && show.over.shown().is_none() && show.toast.shown().is_none()
+    }
+
+    /// The place of the screen in pixels and how its picture is turned, when nothing else in the window has changed.
+    fn part(&self) -> Option<(RECT, i32)> {
+        let kept = self.kept.as_ref().filter(|kept| kept.drawn >= 2 && kept.over.is_none())?;
+        let bar = self.bar();
+        if !self.alone() || bar > 0.01 && bar < 1.0 || kept.shape.is_some() != kept.under.is_some() {
+            return None;
+        }
+        Some((self.pixels(self.screen_rect()), self.picture.as_ref()?.rotation))
+    }
+
+    fn pixels(&self, r: Rect) -> RECT {
+        let px = |v: f32| (v * self.scale).round() as i32;
+        RECT { left: px(r.x), top: px(r.y), right: px(r.right()), bottom: px(r.bottom()) }
+    }
+
+    /// The squares around the round corners of the screen, where something of the body can be seen.
+    fn corner_places(&self) -> [Rect; 4] {
+        let (screen, s, corners) = (self.screen_rect(), self.scale, self.corners(self.screen_rect()));
+        std::array::from_fn(|i| {
+            let side = ((corners[i] * s).ceil() + 1.0) / s;
+            rect(if matches!(i, 1 | 2) { screen.right() - side } else { screen.x }, if i > 1 { screen.bottom() - side } else { screen.y }, side, side)
+        })
+    }
+
+    /// The places for Direct2D, inside of the picture, and those that the card can fill by itself, inside of the window.
+    fn straight(&self, part: RECT, rotation: i32) -> Option<(Vec<RECT>, Vec<RECT>)> {
+        if rotation != 0 || self.roundabout.get() {
+            return None;
+        }
+        if self.kept.as_ref()?.under.is_none() {
+            return Some((Vec::new(), vec![part]));
+        }
+        let corners = self.corner_places().map(|r| self.pixels(r));
+        let rest = beside(part, &corners)?;
+        let moved = |r: RECT| RECT { left: r.left - part.left, top: r.top - part.top, right: r.right - part.left, bottom: r.bottom - part.top };
+        Some((corners.map(moved).to_vec(), rest))
+    }
+
+    /// Puts the next picture of the phone into the window, where everything else stays. Or only into the corners, when
+    /// the rest of it takes the shorter way.
+    fn paint_part(&self, p: &Painter, small: &ID2D1Bitmap1, rotation: i32, only_corners: bool) {
+        let (screen, s) = (self.screen_rect(), self.scale);
+        self.links.borrow_mut().clear();
+        let Some((kept, (image, place))) = self.kept.as_ref().and_then(|kept| Some((kept, kept.under.as_ref()?))) else {
+            return p.ready(small, rotation, screen, None);
+        };
+        for corner in self.corner_places() {
+            p.wipe(corner);
+            p.clipped(corner, || {
+                p.copy(image, *place, s);
+                if only_corners {
+                    p.ready(small, rotation, screen, kept.shape.as_ref());
+                }
+            });
+        }
+        if !only_corners {
+            p.ready(small, rotation, screen, kept.shape.as_ref());
+        }
+    }
+
     fn content(&self, p: &Painter, r: Rect) {
         let mut links = Links::new();
         let touch = |act| self.show.buttons.of(act);
         let look = self.look(Entry(motion::since(self.show.entered)), &touch);
         match self.state {
             State::Video => {
-                if let (Some(image), Some(picture)) = (&self.image, &self.picture) {
-                    match &self.small {
-                        Some((small, _)) => p.ready(small, picture.rotation, r, None),
-                        None => p.picture(image, picture, r),
+                if let Some(picture) = &self.picture {
+                    match (&self.small, &self.image) {
+                        (Some((small, _)), _) if self.morph.is_some() => p.fitted(small, picture.rotation, r),
+                        (Some((small, _)), _) => p.ready(small, picture.rotation, r, None),
+                        (None, Some(image)) => p.picture(image, picture, r),
+                        _ => {}
                     }
                 }
             }
@@ -1201,12 +1560,9 @@ impl App {
                 None => self.paint_body(p),
             }
             shape = self.kept.as_ref().and_then(|kept| kept.shape.clone())
-                .or_else(|| Some(p.kit.squircle(screen, corner_radius(screen.w, screen.h))));
+                .or_else(|| Some(p.kit.rounded(screen, self.corners(screen))));
         }
-        let show = &self.show;
-        let more = self.old.is_some() || show.search.shown().is_some() || show.pick.shown().is_some()
-            || show.question.shown().is_some() || show.over.shown().is_some() || show.toast.shown().is_some();
-        let alone = self.small.as_ref().zip(self.picture.as_ref()).filter(|_| self.state == State::Video && !more);
+        let alone = self.small.as_ref().zip(self.picture.as_ref()).filter(|_| self.alone());
         if let Some(((small, _), picture)) = alone {
             // Nothing lies over the picture, so it can be cut to its shape at once.
             self.links.borrow_mut().clear();
@@ -1236,6 +1592,7 @@ impl App {
                 Some(old) if share < 1.0 => {
                     match old {
                         Old::Picture(image, picture) => p.picture(image, picture, screen),
+                        Old::Small(image, rotation) => p.fitted(image, *rotation, screen),
                         Old::Still(bitmap) => p.bitmap(bitmap, screen, 1.0),
                     }
                     // The picture of the phone comes a little nearer.
@@ -1265,7 +1622,7 @@ impl App {
             }
             if let Some((_, share)) = show.over.shown() {
                 let text = tr("Отпустите, чтобы отправить на iPhone");
-                p.within(None, share, || art::welcome(p, screen, corner_radius(screen.w, screen.h), text, share));
+                p.within(None, share, || art::welcome(p, screen, self.corners(screen), text, share));
             }
             if let Some((toast, share)) = show.toast.shown() {
                 let r = self.toast_rect(p.kit, &toast.text);
@@ -1281,10 +1638,9 @@ impl App {
 
     fn paint_body(&self, p: &Painter) {
         let (screen, body) = (self.screen_rect(), self.body_rect());
-        let radius = corner_radius(screen.w, screen.h) + BEZEL;
-        p.shadow(body, radius, 26.0, 130, 7.0);
+        p.shadow(body, self.body_radius(), 26.0, 130, 7.0);
         self.paint_sides(p, body);
-        p.fill(&p.kit.squircle(body, radius), BODY);
+        p.fill(&p.kit.rounded(body, self.corners(screen).map(|radius| radius + BEZEL)), BODY);
     }
 
     fn toast_rect(&self, kit: &Kit, text: &str) -> Rect {
@@ -1355,9 +1711,13 @@ impl App {
 
     /// Keeps what is on the screen now for the soft change.
     fn snapshot(&mut self) {
-        self.old = match (self.state, &self.image, &self.picture) {
-            (State::Video, Some(image), Some(picture)) => Some(Old::Picture(image.clone(), picture.clone())),
-            (State::Video, ..) => None,
+        self.shrinker.complete(&self.kit);
+        self.old = match (self.state, &self.picture) {
+            (State::Video, Some(picture)) => match &self.small {
+                Some((small, _)) => Some(Old::Small(small.clone(), picture.rotation)),
+                None => self.kit.source(picture).map(|image| Old::Picture(image, picture.clone())),
+            },
+            (State::Video, _) => None,
             _ => {
                 let (w, h) = self.size();
                 let px = |v: f32| (v * self.scale).round().max(1.0) as u32;
@@ -1365,6 +1725,7 @@ impl App {
                 still.ok().map(Old::Still)
             }
         };
+        self.shrinker.let_go();
     }
 
     fn go(&mut self, state: State) {
@@ -1475,7 +1836,7 @@ impl App {
         self.shelf = Shelf::default();
         self.input.forget();
         self.side_down = None;
-        (self.outside, self.grab, self.before, self.ghost) = (None, None, None, None);
+        (self.outside, self.grab, self.before, self.ghost, self.folder) = (None, None, None, None, None);
         if matches!(self.press, Press::Touch | Press::Grab | Press::Side(_)) {
             self.press = Press::None;
         }
@@ -1489,16 +1850,20 @@ impl App {
         }
         let start = self.input.start().map(|(start, _)| start);
         let screen = self.before.take().or_else(|| self.kit.screenshot(self.picture.as_ref()?));
-        let photo = start.zip(screen.as_ref()).and_then(|(start, screen)| {
+        let tile = start.zip(screen.as_ref()).and_then(|(start, screen)| {
             tile::find(screen, start).map_err(|why| log!("grab", "no gallery in {} x {}: {why}", screen.width, screen.height)).ok()
         });
-        // A file in a folder is only copied by its menu.
-        let thing = start.zip(screen.as_ref()).filter(|_| photo.is_none()).and_then(|(start, screen)| tile::item(screen, start));
-        let files = ["documentsapp", "files"].iter().any(|name| self.front.to_lowercase().contains(name));
+        // A file in a folder is only copied by its menu, even if the folder looks like a gallery. Not every phone tells
+        // which app is open, but a file stands alone with its name, and the photos of a gallery touch each other.
+        let files = front::is_files(&self.front);
+        let thing = start.zip(screen.as_ref()).and_then(|(start, screen)| tile::item(screen, start));
+        let photo = tile.filter(|_| !files && thing.is_none());
         self.input.take_back();
         self.flush();
-        self.hold = start.filter(|_| photo.is_none()).map(|place| Hold { place, look: None, tries: 0 });
-        if self.hold.is_some() && (thing.is_some() || files) {
+        self.hold = start.map(|place| Hold {
+            place, down: false, look: None, tries: 0, since: Instant::now(), before: None, looked: None, found: None,
+        });
+        if self.hold.is_some() && photo.is_none() && (thing.is_some() || files) {
             self.open_its_menu();
         } else {
             let (open, close) = start.filter(|_| photo.is_some()).map(|start| self.input.open_and_close(start)).unwrap_or_default();
@@ -1507,7 +1872,7 @@ impl App {
             }
         }
         self.ghost = start.zip(screen).and_then(|(start, screen)| {
-            let shown = photo.or(thing).or_else(|| tile::open(&screen, start))?;
+            let shown = thing.or(tile).or_else(|| tile::open(&screen, start))?;
             self.ghost_of(&screen, shown)
         });
         (self.press, self.grab, self.shape) = (Press::Grab, Some(None), Shape::Arrow);
@@ -1517,24 +1882,49 @@ impl App {
         }
     }
 
-    /// Holds the finger on the file until the menu is there.
+    /// The finger shall be held on the file until its menu is there.
     fn open_its_menu(&mut self) {
-        let Some(hold) = &mut self.hold else { return };
-        // Together with what brings the finger back before.
-        (hold.look, hold.tries) = (Some(Instant::now() + Duration::from_millis(2300)), hold.tries + 1);
+        if let Some(hold) = &mut self.hold {
+            (hold.since, hold.down, hold.look, hold.tries) = (Instant::now(), false, None, hold.tries + 1);
+        }
+    }
+
+    /// Puts the finger down as soon as the screen rests, and then looks for the menu.
+    fn go_on_holding(&mut self) {
+        let now = Instant::now();
+        let Some(hold) = self.hold.as_mut().filter(|hold| hold.tries > 0) else { return };
+        if hold.down {
+            if hold.look.is_some_and(|t| now >= t) {
+                self.read_its_menu();
+            }
+            return;
+        }
+        let waited = now - hold.since;
+        if waited < LIFTED || waited < RESTED && now.saturating_duration_since(self.shown_at) < QUIET {
+            return;
+        }
+        hold.before = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture)).map(Arc::new);
+        (hold.down, hold.since, hold.look) = (true, now, Some(now + LOOK));
         self.input.hold(hold.place);
         self.flush();
+        log!("grab", "held after {} ms", waited.as_millis());
     }
 
     /// Reads the menu that should be open now.
     fn read_its_menu(&mut self) {
         let screen = self.picture.as_ref().and_then(|picture| self.kit.screenshot(picture));
         let (Some(hold), Some(screen)) = (&mut self.hold, screen) else { return };
-        hold.look = None;
-        let (post, number) = (self.post.clone(), self.number);
+        (hold.look, hold.looked) = (None, Some(Instant::now()));
+        let (post, number, before) = (self.post.clone(), self.number, hold.found);
+        let without = hold.before.clone().filter(|_| hold.since.elapsed() < OPENING);
         std::thread::spawn(move || {
+            // As long as nothing has opened there is nothing to read, and a file may be called like the entry.
+            if without.is_some_and(|without| differs(&without, &screen) < OPENED) {
+                post.send(News::Entry(number, None));
+                return;
+            }
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let found = reader::find(&screen, &reader::COPY).unwrap_or_else(|error| {
+            let found = reader::find_again(&screen, before, &reader::COPY).unwrap_or_else(|error| {
                 log!("grab", "cannot read the screen: {:08x}", error.code().0);
                 None
             });
@@ -1544,16 +1934,26 @@ impl App {
 
     fn on_entry(&mut self, found: Option<(f64, f64)>) {
         let Some(hold) = &mut self.hold else { return };
-        log!("grab", "copy in the menu: {}, look {}", found.is_some(), hold.tries);
+        let waited = hold.since.elapsed();
+        // While the menu grows, its "Copy" is elsewhere a moment later. No picture since then: nothing moves.
+        let still = hold.looked.is_some_and(|looked| self.shown_at < looked);
+        let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
         match found {
-            Some(place) => {
+            Some(place) if still && waited > OPENING || waited > SETTLED || hold.found.is_some_and(|before| same(before, place)) => {
+                log!("grab", "copy in the menu after {} ms, look {}", waited.as_millis(), hold.tries);
                 self.hold = None;
                 let touches = self.input.tap(place);
                 self.send(Command::GrabBy { folder: waiting_folder(), touches });
             }
-            // The menu may still be growing.
-            None if hold.tries < 3 => (hold.look, hold.tries) = (Some(Instant::now() + Duration::from_millis(500)), hold.tries + 1),
-            None => {
+            _ if waited < NO_MENU => {
+                (hold.look, hold.found, hold.tries) = (Some(Instant::now()), found, hold.tries + 1);
+                if found.is_some() {
+                    // Only whether it has stopped growing is missing.
+                    self.read_its_menu();
+                }
+            }
+            _ => {
+                log!("grab", "no copy in the menu, {} looks", hold.tries);
                 self.hold = None;
                 // A tap beside a menu closes it.
                 for (command, delay) in self.input.tap((0.02, 0.5)) {
@@ -1565,7 +1965,136 @@ impl App {
     }
 
     fn say_until_files(&mut self) {
-        self.say_long("Беру с iPhone…");
+        self.say_long(TAKING);
+    }
+
+    /// How far the files are.
+    fn say_share(&mut self, percent: u32) {
+        let text = if self.giving { SENDING } else if self.grab.is_some_and(|to| to != Some(Released::Here)) { TAKING } else { return };
+        self.say_long(text);
+        if let Some(toast) = &mut self.toast {
+            toast.text = format!("{} {percent} %", toast.text);
+        }
+    }
+
+    /// Whether something else hides the window, so that nobody could see its pictures.
+    fn look_for_cover(&mut self) {
+        let now = Instant::now();
+        if now < self.cover_at {
+            return;
+        }
+        let covered = self.state == State::Video && !unsafe { IsIconic(self.main) }.as_bool() && cover::hidden(self.main);
+        // Nobody has to wait when it can be seen again.
+        self.cover_at = now + if covered { Duration::ZERO } else { Duration::from_millis(400) };
+        if covered != self.covered {
+            (self.covered, self.dirty) = (covered, true);
+        }
+    }
+
+    /// Asks for a newer version on a thread of its own.
+    fn look_for_update(&mut self, asked: bool) {
+        if asked {
+            self.say_long("Проверяю обновления…");
+        }
+        let post = self.post.clone();
+        std::thread::spawn(move || post.send(News::Update(asked, update::latest())));
+    }
+
+    fn on_update(&mut self, asked: bool, latest: Option<String>) {
+        if asked {
+            (self.toast, self.dirty) = (None, true);
+        }
+        match latest {
+            Some(latest) => {
+                self.config.set("asked", update::clock());
+                if update::is_newer(&latest, &update::own()) {
+                    self.newer = Some(latest);
+                    self.tell_update();
+                } else if asked {
+                    self.say(&format!("{} {}", tr("Установлена последняя версия"), update::own()));
+                }
+            }
+            None if asked => self.say("Не удалось проверить обновления"),
+            None => {}
+        }
+    }
+
+    /// Once, and only when nothing else is being said.
+    fn tell_update(&mut self) {
+        if self.toast.is_none() && self.question.is_none() && self.press == Press::None && self.grab.is_none()
+            && matches!(self.state, State::Waiting | State::Failed | State::Video)
+            && let Some(version) = self.newer.take()
+        {
+            let text = format!("{} {}  ·  {}", tr("Вышла новая версия"), update::short(&version), tr("Обновить"));
+            self.offered = Some(version);
+            self.say_with(&text, Some(Act::Update));
+            if let Some(toast) = &mut self.toast {
+                toast.until += Duration::from_secs(9);
+            }
+        }
+    }
+
+    /// Downloads the version the user was told of. The picture goes on meanwhile.
+    fn install_update(&mut self) {
+        self.toast = None;
+        if self.loading || self.next.is_some() {
+            return;
+        }
+        let Some(version) = self.offered.clone() else { return };
+        self.loading = true;
+        self.say_long(LOADING);
+        let post = self.post.clone();
+        std::thread::spawn(move || {
+            let program = update::install(&version, |percent| post.send(News::Loaded(percent)));
+            post.send(News::Installed(program));
+        });
+    }
+
+    /// Whether this sentence, without its percent, is the one being said.
+    fn saying(&self, text: &str) -> bool {
+        self.toast.as_ref().is_some_and(|toast| words_of(&toast.text) == tr(text))
+    }
+
+    fn on_loaded(&mut self, percent: u32) {
+        // Something else that is being said is not cut off.
+        if self.loading && (self.toast.is_none() || self.saying(LOADING)) {
+            self.say_long(LOADING);
+            if let Some(toast) = &mut self.toast {
+                toast.text = format!("{} {percent} %", toast.text);
+            }
+        }
+    }
+
+    fn on_installed(&mut self, program: Option<PathBuf>) {
+        self.loading = false;
+        if self.saying(LOADING) {
+            (self.toast, self.dirty) = (None, true);
+        }
+        if program.is_none() {
+            self.say_with(&format!("{}  ·  {}", tr("Не удалось обновить"), tr("Открыть")), Some(Act::UpdatePage));
+            if let Some(toast) = &mut self.toast {
+                toast.until += Duration::from_secs(9);
+            }
+            return;
+        }
+        self.next = program;
+        if !self.idle() {
+            self.say("Обновление готово. Программа перезапустится, когда освободится");
+        }
+    }
+
+    /// Whether the program may be started anew without taking anything from the user.
+    fn idle(&self) -> bool {
+        self.recorder.is_none() && !self.saving && self.finishing.iter().all(|film| film.is_finished()) && !self.giving
+            && self.paste.is_none() && self.grab.is_none() && self.carry.is_none() && self.pick.is_none() && self.search.is_none()
+            && self.question.is_none() && self.menu.is_none() && self.press == Press::None && self.state != State::Pairing
+    }
+
+    fn say_updated(&mut self) {
+        self.say(&format!("{} {}", tr("Обновлено до"), update::own()));
+        if let Some(toast) = &mut self.toast {
+            toast.until += Duration::from_secs(3);
+        }
     }
 
     /// Stays until something else is said.
@@ -1595,7 +2124,7 @@ impl App {
         (self.giving, self.search, self.paste) = (true, None, None);
         to_front(self.main);
         self.send(Command::Give(files));
-        self.say_long("Отправляю на iPhone…");
+        self.say_long(SENDING);
     }
 
     /// Where the field for a message should be, when there is one.
@@ -1669,6 +2198,13 @@ impl App {
         Ghost::show(&self.kit, self.main, self.scale, &bitmap, (from.w * k, from.h * k), cursor()).ok()
     }
 
+    /// Moves the files to where the mouse was let go. False when Explorer shows no real folder or nothing may be put there.
+    fn put_into_folder(&mut self, files: &[PathBuf]) -> bool {
+        // It was asked long before the files came.
+        let folder = self.folder.take().and_then(|answer| answer.recv_timeout(Duration::from_secs(1)).ok());
+        folder.is_some_and(|folder| put_away(files, &folder).is_some())
+    }
+
     fn on_files(&mut self, files: Vec<PathBuf>) {
         // Nothing was selected, and no photo is open.
         if files.is_empty() && self.grab.is_some() && self.hold.as_ref().is_some_and(|hold| hold.tries == 0) {
@@ -1688,19 +2224,25 @@ impl App {
                 if self.press == Press::Grab {
                     self.press = Press::None;
                 }
-                self.say("Нечего забрать. Выделите файл или откройте фото и потяните ещё раз");
+                self.say("Нечего забрать. Откройте фото или тяните файл прямо из папки");
             }
             None if held => self.carry = Some(files),
             Some(Released::Here) => files.iter().for_each(|file| drop(std::fs::remove_file(file))),
-            Some(Released::Desktop) if put_away(&files, &known_folder(&FOLDERID_Desktop)) => {
+            Some(Released::Desktop(at)) if put_on_desktop(&files, at) => {
                 self.say("Сохранено на рабочий стол");
             }
+            Some(Released::Folder) if self.put_into_folder(&files) => self.say("Сохранено в папку"),
             _ => {
                 if self.press == Press::Grab {
                     self.press = Press::None;
                 }
-                put_away(&files, &records_folder());
-                self.say_with("Сохранено в «Изображения»", Some(Act::Folder));
+                let (folder, text, act) = if files.iter().all(|file| is_film(file)) {
+                    (records_folder(), "Сохранено в «Видео»", Act::Folder)
+                } else {
+                    (files_folder(), "Сохранено в «Изображения»", Act::Files)
+                };
+                put_away(&files, &folder);
+                self.say_with(text, Some(act));
             }
         }
     }
@@ -1819,6 +2361,9 @@ impl App {
                     Err(text) => self.say(text),
                 },
                 News::Entry(number, found) if number == self.number => self.on_entry(found),
+                News::Update(asked, latest) => self.on_update(asked, latest),
+                News::Loaded(percent) => self.on_loaded(percent),
+                News::Installed(program) => self.on_installed(program),
                 News::Record(number, told) => self.on_record(number == self.record_number, told),
                 _ => {}
             }
@@ -1854,7 +2399,9 @@ impl App {
             self.start_morph();
         }
         self.source = new.size;
-        self.image = self.kit.source(&new);
+        // The whole picture is only needed when the card cannot make it smaller.
+        self.image = None;
+        self.shown_at = Instant::now();
         self.picture = Some(new);
         self.small = None;
         self.fresh = true;
@@ -1868,8 +2415,14 @@ impl App {
                     self.dirty = true;
                 }
             }
-            Event::Device(name) => {
-                self.config.set("phone", name);
+            Event::Device(name, model) => {
+                if !name.is_empty() {
+                    self.config.set("phone", name);
+                }
+                if !model.is_empty() && model != self.config.text("model") {
+                    self.config.set("model", model);
+                    self.start_morph();
+                }
                 self.dirty = true;
             }
             Event::Live => {
@@ -1917,6 +2470,7 @@ impl App {
                 self.shelf.icons.insert(id, icon);
                 self.dirty |= self.search.is_some();
             }
+            Event::Share(percent) => self.say_share(percent),
             Event::Grabbed(files) => self.on_files(files),
             Event::Given(problem) => {
                 self.giving = false;
@@ -2007,7 +2561,9 @@ impl App {
             }
             return;
         }
-        let Some(picture) = self.picture.clone().filter(|_| self.controls()) else { return };
+        // The film may hold it for long.
+        let picture = self.picture.as_ref().filter(|_| self.controls()).and_then(|picture| picture.settled(&self.kit.graphics));
+        let Some(picture) = picture else { return };
         self.record_number += 1;
         let (number, post) = (self.record_number, self.post.clone());
         self.recorder = Recorder::start(self.kit.graphics.clone(), picture, records_folder(),
@@ -2400,7 +2956,13 @@ impl App {
                 self.ghost = None;
                 if self.grab.is_some() {
                     let here = self.body_rect().contains(pos);
-                    self.grab = Some(Some(if here { Released::Here } else if on_desktop(at) { Released::Desktop } else { Released::Elsewhere }));
+                    self.folder = if here { None } else { folder_under(at) };
+                    self.grab = Some(Some(match () {
+                        _ if here => Released::Here,
+                        _ if on_desktop(at) => Released::Desktop(at),
+                        _ if self.folder.is_some() => Released::Folder,
+                        _ => Released::Elsewhere,
+                    }));
                     if here {
                         self.toast = None;
                     } else {
@@ -2594,7 +3156,11 @@ impl App {
             "siri" => Act::Press(Button::Siri),
             "volume-up" => Act::Press(Button::VolumeUp),
             "volume-down" => Act::Press(Button::VolumeDown),
-            "mute" => Act::Press(Button::Mute),
+            // The switch of the phone, when it has one.
+            "mute" => {
+                let ring = self.phone().keys.iter().any(|key| key.button == Button::Ring);
+                Act::Press(if ring { Button::Ring } else { Button::Mute })
+            }
             _ => Act::Press(Button::Home),
         };
         self.act(act);
@@ -2662,9 +3228,11 @@ impl App {
             Act::Press(button) => self.send(Command::Button(button, Way::Click)),
             Act::Dim => self.job(self.undim().unwrap_or(Job::Dim)),
             Act::Switcher => self.input.switcher(),
+            Act::ControlCentre if self.phone().home => self.input.pull_up(),
             Act::ControlCentre => self.input.pull_down(true),
             Act::Notices => self.input.pull_down(false),
             Act::Back => self.input.back(),
+            Act::Unlock if self.phone().home => self.input.unlock_by_button(self.state == State::Locked),
             Act::Unlock => self.input.unlock(self.state == State::Locked),
             Act::Keyboard => self.send(Command::Button(Button::Keyboard, Way::Click)),
             Act::Words => self.start_pick(),
@@ -2695,11 +3263,18 @@ impl App {
             Act::Shot => self.screenshot(),
             Act::Record => self.record(),
             Act::Pause => self.pause(),
-            Act::Folder => {
-                let folder = records_folder();
+            Act::Folder | Act::Files => {
+                let folder = if act == Act::Files { files_folder() } else { records_folder() };
                 let _ = std::fs::create_dir_all(&folder);
                 let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
             }
+            Act::LookForUpdate => self.look_for_update(true),
+            Act::Update => self.install_update(),
+            Act::UpdatePage => {
+                self.toast = None;
+                unsafe { ShellExecuteW(None, w!("open"), update::PAGE, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+            }
+            Act::Remove => self.remove(),
             Act::Yes => {
                 if let Some(question) = self.question.take() {
                     if question.title == LOSE_RECORD {
@@ -2786,9 +3361,22 @@ impl App {
         (self.pairing, self.pair_number) = (None, self.pair_number + 1);
         let done = crate::paths::forget_pair();
         self.config.set("phone", "");
+        self.config.set("model", "");
         self.go(State::Waiting);
         self.drop_picture();
         self.say(if done { "Пара сброшена" } else { "Не удалось удалить файл пары" });
+    }
+
+    fn remove(&mut self) {
+        if !self.record_guard(Act::Remove) {
+            return;
+        }
+        if self.confirmed != Some(Act::Remove) {
+            self.ask("Удалить программу?", "Программа, пара, настройки и ярлыки удалятся навсегда. Записи в папке «Видео» останутся. Пару на iPhone удалите сами: Настройки → Разработчик → Paired Computers.",
+                "Удалить", Act::Remove);
+            return;
+        }
+        (self.remove, self.quit) = (true, true);
     }
 
     fn screenshot(&mut self) {
@@ -2876,6 +3464,7 @@ impl App {
                 m.push(Item::new("Домой", Act::Press(Button::Home)).keys(key("home")));
                 m.push(Item::new("Рамка", Act::Frame).checked(on("frame")));
                 m.push(Item::new("Боковые кнопки", Act::Sides).checked(on("sides")).enabled(on("frame")));
+                m.push(Item::new("Затемнить экран iPhone", Act::Dim).checked(self.undim().is_some()).keys(key("dim")));
                 m.push(Item::line());
                 let text = if self.recording.is_some() { "Остановить и сохранить запись" } else { "Записать экран" };
                 m.push(Item::new(text, Act::Record).enabled(!self.saving).keys(key("record")));
@@ -2908,6 +3497,8 @@ impl App {
             m.push(Item::new("Отключить iPhone", Act::Disconnect));
         }
         m.push(Item::line());
+        m.push(Item::new("Проверить обновления", Act::LookForUpdate));
+        m.push(Item::new("Удалить программу…", Act::Remove));
         m.push(Item::new("Выйти", Act::Close).keys(key("quit")));
         let area = monitor_of((at.0 as f32, at.1 as f32), true).unwrap_or_default().1;
         self.menu = Menu::open(&self.kit, self.main, self.scale, area, at, right, m).ok();
@@ -2955,7 +3546,8 @@ impl App {
     /// The explanation for what is under the mouse.
     fn tip_text(&self) -> Option<String> {
         let (text, key) = match (self.side_hover, self.hover) {
-            (Some(Button::Mute), _) => ("Беззвучный режим iPhone", ""),
+            (Some(Button::Ring), _) => ("Беззвучный режим iPhone", ""),
+            (Some(Button::Action), _) => ("Кнопка действия", ""),
             (Some(Button::VolumeUp), _) => ("Громче", ""),
             (Some(Button::VolumeDown), _) => ("Тише", ""),
             (Some(_), _) => ("Блокировка · удерживайте для Siri", ""),
@@ -3000,9 +3592,6 @@ impl App {
             self.look_at_board();
         }
         self.go_on_pasting();
-        if self.hold.as_ref().is_some_and(|hold| hold.look.is_some_and(|t| now >= t)) {
-            self.read_its_menu();
-        }
         // The phone lifts a photo after half a second.
         if self.press == Press::Touch && self.before.is_none() && self.input.start().is_some_and(|(_, still)| still)
             && now.duration_since(self.touched).as_millis() > 220
@@ -3036,6 +3625,19 @@ impl App {
         if self.toast.as_ref().is_some_and(|t| now >= t.until) {
             self.toast = None;
             self.dirty = true;
+        }
+        self.look_for_cover();
+        if self.update_at.is_some_and(|t| now >= t) {
+            // The program may stay open for days.
+            self.update_at = Some(now + Duration::from_secs(3 * 3600));
+            let since = (update::clock() - self.config.number("asked")).abs();
+            if self.config.flag("updates") && since > 20.0 * 3600.0 {
+                self.look_for_update(false);
+            }
+        }
+        self.tell_update();
+        if self.next.is_some() && !self.restart && self.idle() {
+            (self.restart, self.quit) = (true, true);
         }
         self.watch_cursor(cursor(), now);
         self.flush();
@@ -3140,12 +3742,18 @@ impl App {
             }
             WM_TIMER => {
                 if w.0 == TICK { self.tick() } else { self.dirty |= self.spinning() }
+                self.go_on_holding();
+                if self.covered {
+                    self.look_for_cover();
+                }
                 DONE
             }
             WM_ACTIVATE => {
                 self.active = w.0 & 0xFFFF != 0;
                 self.dirty = true;
                 if self.active {
+                    // It has just come to the front.
+                    self.dirty |= std::mem::take(&mut self.covered);
                     self.board_at.get_or_insert_with(Instant::now);
                 } else {
                     self.input.up();

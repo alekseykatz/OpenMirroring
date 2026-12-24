@@ -1,6 +1,6 @@
 //! The picture and the sound of the iPhone: starting the streams, receiving them, bringing them back.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +25,16 @@ const RESTART_PAUSE: Duration = Duration::from_secs(15);
 const RETRY: Duration = Duration::from_secs(6);
 const PROBE_PAUSE: Duration = Duration::from_secs(15);
 const MOTION_BYTES: usize = 200_000;
+/// Only complete pictures of this size tell how fast the phone sends.
+const HEAVY: usize = 24_000;
+/// Bytes in a millisecond, some 13 Mbit/s. Usually it is 40 to 90, and 8 when the tunnel has become slow.
+const SLOW: usize = 1_625;
+/// So many of them in a row, which in motion takes about as many seconds.
+const ENOUGH: usize = 5;
+const MOVE_PAUSE: Duration = Duration::from_secs(60);
+
+/// True while a second tunnel is being opened. If the first one ends because of that, the next session does without.
+static OPENING: AtomicBool = AtomicBool::new(false);
 
 /// For the decoder.
 #[derive(Debug)]
@@ -86,6 +96,77 @@ impl Target {
     }
 }
 
+/// The stream that is shown, and a new one beside it that takes over with its first complete picture.
+struct Lines<T> {
+    now: Option<Arc<T>>,
+    next: Option<Arc<T>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Turn {
+    Now,
+    Next,
+    Over,
+}
+
+impl<T> Lines<T> {
+    fn turn(&self, of: &Arc<T>) -> Turn {
+        let is = |line: &Option<Arc<T>>| line.as_ref().is_some_and(|line| Arc::ptr_eq(line, of));
+        if is(&self.next) {
+            Turn::Next
+        } else if self.now.is_none() || is(&self.now) {
+            // The first pictures may come before the stream is noted here.
+            Turn::Now
+        } else {
+            Turn::Over
+        }
+    }
+
+    fn take_over(&mut self) {
+        self.now = self.next.take().or(self.now.take());
+    }
+}
+
+/// How fast complete pictures come. After some minutes the phone may send a tunnel many times slower than the network
+/// could, and that lasts until there is a new tunnel. Then every large picture comes late, and the sound behind it.
+#[derive(Default)]
+struct Speed {
+    last: VecDeque<(Instant, usize, Duration)>,
+    moved: Option<Instant>,
+    helped: bool,
+    in_vain: u32,
+}
+
+impl Speed {
+    fn note(&mut self, now: Instant, bytes: usize, took: Duration) {
+        if bytes >= HEAVY {
+            self.last.push_back((now, bytes, took));
+            if self.last.len() > ENOUGH {
+                self.last.pop_front();
+            }
+            self.helped |= self.last.len() == ENOUGH && !self.slow(now);
+        }
+    }
+
+    fn slow(&self, now: Instant) -> bool {
+        let bytes: usize = self.last.iter().map(|(_, bytes, _)| bytes).sum();
+        let took: Duration = self.last.iter().map(|(.., took)| *took).sum();
+        self.last.len() == ENOUGH && now - self.last[0].0 < Duration::from_secs(15)
+            && bytes < SLOW * took.as_millis() as usize
+    }
+
+    /// Whether to move to a new tunnel. A slow network does not get faster by that, so then the attempts become rare.
+    fn due(&self, now: Instant) -> bool {
+        self.slow(now) && self.moved.is_none_or(|at| now - at >= MOVE_PAUSE * (1 << self.in_vain.min(5)))
+    }
+
+    fn moving(&mut self, now: Instant) {
+        self.in_vain = if self.helped || self.moved.is_none() { 0 } else { self.in_vain + 1 };
+        (self.moved, self.helped) = (Some(now), false);
+        self.last.clear();
+    }
+}
+
 struct Watch {
     started: Option<Instant>,
     heard: Option<Instant>,
@@ -100,10 +181,15 @@ struct Watch {
     window: VecDeque<(Instant, usize)>,
     moving_since: Option<Instant>,
     quiet_since: Option<Instant>,
+    speed: Speed,
 }
 
 pub struct Media {
     phone: Phone,
+    /// A tunnel for the picture alone, once the first one has become slow.
+    own: Mutex<Option<Phone>>,
+    /// A second tunnel has ended the first one before.
+    alone: bool,
     session: Uuid,
     feed: SyncSender<Feed>,
     sound: Box<dyn Fn(&[u8]) + Send + Sync>,
@@ -112,7 +198,7 @@ pub struct Media {
     display: Mutex<(Display, Option<String>)>,
     video: tokio::sync::Mutex<Option<Line>>,
     audio: tokio::sync::Mutex<Option<Line>>,
-    target: Mutex<Option<Arc<Target>>>,
+    lines: Mutex<Lines<Target>>,
     sound_packets: Mutex<Option<Arc<Target>>>,
     pub pictures: AtomicU64,
 }
@@ -122,22 +208,24 @@ impl Media {
         -> Arc<Self> {
         let now = Instant::now();
         Arc::new(Media {
-            phone, session: Uuid::new_v4(), feed, sound, notify,
+            phone, own: Default::default(), alone: OPENING.load(Relaxed), session: Uuid::new_v4(), feed, sound, notify,
             watch: Mutex::new(Watch {
                 started: None, heard: None, refreshed: now, restarted: None, probed: now, restarts: 0, silent: false,
                 need_key: true, reset: false, description: None, window: VecDeque::new(), moving_since: None,
-                quiet_since: None,
+                quiet_since: None, speed: Speed::default(),
             }),
             display: Mutex::new((Display { id: 1, ..Default::default() }, None)),
             video: Default::default(), audio: Default::default(),
-            target: Default::default(), sound_packets: Default::default(), pictures: AtomicU64::new(0),
+            lines: Mutex::new(Lines { now: None, next: None }), sound_packets: Default::default(), pictures: AtomicU64::new(0),
         })
     }
 
     async fn begin(&self, video: bool) -> Res<(Service, UdpSocketHandle, plist::Dictionary)> {
-        let mut service = Service::open(&self.phone, super::image::DISPLAY).await?;
-        let socket = self.phone.udp().await?;
-        let (ours, theirs) = self.phone.addresses();
+        let own = if video { self.own.lock().unwrap().clone() } else { None };
+        let phone = own.as_ref().unwrap_or(&self.phone);
+        let mut service = Service::open(phone, super::image::DISPLAY).await?;
+        let socket = phone.udp().await?;
+        let (ours, theirs) = phone.addresses();
         let int = |v: i64| dict([("int", XPCObject::Int64(v))]);
         let mut options = vec![
             ("AVCMediaStreamNegotiatorAccessNetworkType", int(1)),
@@ -167,7 +255,8 @@ impl Media {
         Ok((service, socket, config))
     }
 
-    async fn line(self: &Arc<Self>, video: bool) -> Res<Line> {
+    /// `beside`: the stream before goes on until the first complete picture of this one is here.
+    async fn line(self: &Arc<Self>, video: bool, beside: bool) -> Res<Line> {
         let (service, socket, config) = self.begin(video).await?;
         let number = |key: &str| config.get(key)
             .and_then(|v| v.as_unsigned_integer().or(v.as_signed_integer().map(|v| v as u64))).unwrap_or(0);
@@ -175,6 +264,9 @@ impl Media {
             socket, port: number("SourcePort") as u16, ours: number("RemoteSSRC") as u32,
             theirs: number("LocalSSRC") as u32, highest: Default::default(), packets: Default::default(),
         });
+        if beside {
+            self.lines.lock().unwrap().next = Some(target.clone());
+        }
         let (media, input, output) = (self.clone(), target.clone(), target.clone());
         let receive = tokio::spawn(async move {
             if video { media.receive_video(input).await } else { media.receive_audio(input).await }
@@ -206,7 +298,7 @@ impl Media {
         let mut line = self.audio.lock().await;
         *line = None;
         *self.sound_packets.lock().unwrap() = None;
-        let new = self.line(false).await?;
+        let new = self.line(false, false).await?;
         *self.sound_packets.lock().unwrap() = Some(new.target.clone());
         *line = Some(new);
         Ok(())
@@ -215,15 +307,15 @@ impl Media {
     pub async fn start_video(self: &Arc<Self>) -> Res<()> {
         let mut line = self.video.lock().await;
         let again = line.take().is_some();
-        *self.target.lock().unwrap() = None;
+        *self.lines.lock().unwrap() = Lines { now: None, next: None };
         {
             let mut watch = self.watch.lock().unwrap();
             watch.need_key = true;
             watch.reset = again;
             watch.window.clear();
         }
-        let new = self.line(true).await?;
-        *self.target.lock().unwrap() = Some(new.target.clone());
+        let new = self.line(true, false).await?;
+        self.lines.lock().unwrap().now = Some(new.target.clone());
         *line = Some(new);
         let now = Instant::now();
         let mut watch = self.watch.lock().unwrap();
@@ -236,8 +328,44 @@ impl Media {
         Ok(())
     }
 
+    /// Brings the full speed back: opens a new tunnel beside the slow one and lets the picture go over to it. The sound,
+    /// the touches and files on their way stay where they are.
+    async fn move_over(self: &Arc<Self>) -> Res<()> {
+        let mut line = self.video.lock().await;
+        self.watch.lock().unwrap().speed.moving(Instant::now());
+        OPENING.store(true, Relaxed);
+        let new = self.phone.again().await;
+        if !self.phone.alive().await {
+            return Err(Fail::Link(-993, "the second tunnel has ended the first".into()));
+        }
+        OPENING.store(false, Relaxed);
+        let before = self.own.lock().unwrap().replace(new?);
+        let result = within(8.0, async {
+            let new = self.line(true, true).await?;
+            while self.lines.lock().unwrap().turn(&new.target) != Turn::Now {
+                sleep(Duration::from_millis(5)).await;
+            }
+            Ok(new)
+        }).await;
+        let (unused, result) = match result {
+            Ok(new) => {
+                *line = Some(new);
+                (before, Ok(()))
+            }
+            Err(fail) => {
+                self.lines.lock().unwrap().next = None;
+                (std::mem::replace(&mut *self.own.lock().unwrap(), before), Err(fail))
+            }
+        };
+        if let Some(unused) = unused {
+            unused.close().await;
+        }
+        result
+    }
+
     /// Tells the phone to end every stream. Otherwise its camera and microphone stay blocked.
     pub async fn stop(&self) {
+        OPENING.store(false, Relaxed);
         let _ = within(2.0, async {
             *self.video.lock().await = None;
             *self.audio.lock().await = None;
@@ -247,6 +375,10 @@ impl Media {
             let mut service = Service::open(&self.phone, super::image::DISPLAY).await?;
             service.call("stopmediastream", dict([("stopAll", XPCObject::Bool(true))]), Some("mediastreamstop")).await
         }).await;
+        let own = self.own.lock().unwrap().take();
+        if let Some(own) = own {
+            own.close().await;
+        }
     }
 
     async fn receive_audio(&self, target: Arc<Target>) {
@@ -263,19 +395,36 @@ impl Media {
 
     async fn receive_video(&self, target: Arc<Target>) {
         let mut parts = Assembler::default();
+        let mut begun = None;
         while let Ok(datagram) = target.socket.recv().await {
             // The phone also sends its own report once a second, even when the screen does not change.
-            self.watch.lock().unwrap().heard = Some(Instant::now());
+            let now = Instant::now();
+            self.watch.lock().unwrap().heard = Some(now);
             let Some(packet) = rtp::parse(&datagram.data) else { continue };
             target.packets.fetch_add(1, Relaxed);
             target.highest.store(rtp::extend(target.highest.load(Relaxed), packet.sequence), Relaxed);
-            let ask = match parts.push(&packet) {
-                Assembled::Nothing => false,
-                Assembled::Damaged => {
+            let start = *begun.get_or_insert(now);
+            if packet.marker {
+                begun = None;
+            }
+            let turn = self.lines.lock().unwrap().turn(&target);
+            let ask = match (parts.push(&packet), turn) {
+                (Assembled::Nothing, _) | (_, Turn::Over) => false,
+                (Assembled::Picture(picture), Turn::Next) if picture.key => {
+                    self.lines.lock().unwrap().take_over();
+                    !self.deliver(&parts, picture)
+                }
+                (_, Turn::Next) => true,
+                (Assembled::Damaged, Turn::Now) => {
                     self.lost();
                     true
                 }
-                Assembled::Picture(picture) => !self.deliver(&parts, picture),
+                (Assembled::Picture(picture), Turn::Now) => {
+                    if picture.key {
+                        self.watch.lock().unwrap().speed.note(now, picture.data.len(), now - start);
+                    }
+                    !self.deliver(&parts, picture)
+                }
             };
             if ask && self.may_ask(LOST) {
                 target.send(rtp::picture_loss(target.ours, target.theirs)).await;
@@ -341,7 +490,7 @@ impl Media {
     }
 
     async fn ask(&self) {
-        let target = self.target.lock().unwrap().clone();
+        let target = self.lines.lock().unwrap().now.clone();
         if let Some(target) = target {
             self.watch.lock().unwrap().refreshed = Instant::now();
             target.send(rtp::picture_loss(target.ours, target.theirs)).await;
@@ -397,6 +546,16 @@ impl Media {
                 }
             }
             let mut failed = false;
+            let due = {
+                let watch = self.watch.lock().unwrap();
+                !self.alone && !watch.silent && watch.speed.due(Instant::now())
+            };
+            if due {
+                log!("stream", "{}", match self.move_over().await {
+                    Ok(()) => "the phone had become slow: the picture has a new tunnel".into(),
+                    Err(fail) => format!("the phone has become slow, no new tunnel: {}", fail.short()),
+                });
+            }
             if restart {
                 let silent = self.watch.lock().unwrap().silent;
                 match within(10.0, self.start_video()).await {
@@ -407,6 +566,8 @@ impl Media {
                     Err(fail) => {
                         failed = true;
                         log!("stream", "restart failed: {}", fail.short());
+                        // Perhaps only the tunnel of the picture has ended.
+                        *self.own.lock().unwrap() = None;
                         if matches!(fail, Fail::Busy) {
                             (self.notify)(News::Busy);
                         }

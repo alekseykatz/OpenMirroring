@@ -8,5 +8,6 @@ pub mod log;
 pub mod media;
 pub mod net;
 pub mod paths;
+pub mod remove;
 pub mod shortcuts;
 pub mod ui;
