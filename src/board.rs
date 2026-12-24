@@ -1,4 +1,7 @@
 //! The clipboard of Windows, and the pictures in it.
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER, HBITMAP, HPALETTE};
 use windows::Win32::Graphics::Imaging::{
@@ -20,6 +23,7 @@ use crate::net::clipboard::Clip;
 const TEXT: u32 = 13;
 const BITMAP: u32 = 2;
 const DIB: u32 = 8;
+const FILES: u32 = 15;
 
 struct Board;
 
@@ -120,6 +124,22 @@ pub fn set_text(owner: HWND, text: &str) -> bool {
         .flat_map(u16::to_le_bytes).collect();
     let Some(board) = Board::open(owner) else { return false };
     unsafe { EmptyClipboard() }.is_ok() && board.put(TEXT, &wide).is_ok()
+}
+
+/// A list of files as Windows wants it: a head of 20 bytes that says where the names begin and that their letters have
+/// two bytes, then the names, each with a zero behind it, and one more zero.
+fn list(files: &[PathBuf]) -> Vec<u8> {
+    let head = [20u32, 0, 0, 0, 1].into_iter().flat_map(u32::to_le_bytes);
+    let names = files.iter().flat_map(|file| file.as_os_str().encode_wide().chain([0])).chain([0]);
+    head.chain(names.flat_map(u16::to_le_bytes)).collect()
+}
+
+/// Files that Explorer and every messenger can paste. They stay where they are.
+pub fn set_files(owner: HWND, files: &[PathBuf]) -> bool {
+    let Some(board) = Board::open(owner) else { return false };
+    let effect = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+    let empty = unsafe { EmptyClipboard() }.is_ok();
+    empty && board.put(FILES, &list(files)).is_ok() && board.put(effect, &1u32.to_le_bytes()).is_ok()
 }
 
 /// A picture ready for the clipboard, in the forms that programs understand.

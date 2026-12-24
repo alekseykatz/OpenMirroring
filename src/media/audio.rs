@@ -1,7 +1,8 @@
 //! Plays the sound of the iPhone on the usual output of Windows.
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread::Thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -26,8 +27,18 @@ const BLOCKS: usize = 7;
 
 struct Shared {
     waiting: Mutex<VecDeque<i16>>,
-    muted: AtomicBool,
+    /// In percent, 0 while it is turned off.
+    volume: AtomicU32,
+    /// Nobody shall hear anything for a while, so the output of Windows is given back.
+    asleep: AtomicBool,
     halt: AtomicBool,
+}
+
+impl Shared {
+    /// What every sample is multiplied by. The ear hears half of it as more than a half, so it falls faster.
+    fn gain(&self) -> f32 {
+        (self.volume.load(Relaxed).min(100) as f32 / 100.0).powi(2)
+    }
 }
 
 struct Input {
@@ -41,28 +52,49 @@ struct Input {
 pub struct Sound {
     shared: Arc<Shared>,
     input: Mutex<Input>,
+    output: Option<Thread>,
 }
 
 impl Sound {
-    pub fn start(muted: bool) -> Arc<Self> {
+    pub fn start(volume: u32) -> Arc<Self> {
         let shared = Arc::new(Shared {
-            waiting: Mutex::default(), muted: AtomicBool::new(muted), halt: AtomicBool::new(false),
+            waiting: Mutex::default(), volume: AtomicU32::new(volume), asleep: AtomicBool::new(false),
+            halt: AtomicBool::new(false),
         });
         let output = shared.clone();
-        let _ = std::thread::Builder::new().name("sound".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("sound".into()).spawn(move || {
             while !output.halt.load(Relaxed) {
-                if let Err(code) = play(&output) {
+                if output.asleep.load(Relaxed) {
+                    std::thread::park();
+                } else if let Err(code) = play(&output) {
                     crate::log!("sound", "the output stopped ({code})");
+                    // No output or it was unplugged: try again.
+                    std::thread::sleep(Duration::from_secs(1));
                 }
-                // No output or it was unplugged: try again.
-                std::thread::sleep(Duration::from_secs(1));
             }
         });
-        Arc::new(Sound { shared, input: Mutex::new(Input { decoder: None, errors: 0, pcm: Vec::new(), tap: None }) })
+        Arc::new(Sound {
+            shared, input: Mutex::new(Input { decoder: None, errors: 0, pcm: Vec::new(), tap: None }),
+            output: thread.ok().map(|thread| thread.thread().clone()),
+        })
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.shared.muted.store(muted, Relaxed);
+    /// Only of this program, not of Windows. In percent.
+    pub fn set_volume(&self, volume: u32) {
+        self.shared.volume.store(volume, Relaxed);
+    }
+
+    /// Nothing is decoded and played until it is woken again. A film still gets its sound.
+    pub fn sleep(&self, on: bool) {
+        self.shared.asleep.store(on, Relaxed);
+        self.shared.waiting.lock().unwrap().clear();
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(output) = &self.output {
+            output.unpark();
+        }
     }
 
     pub fn tap(&self, tap: Option<Tap>) {
@@ -72,6 +104,10 @@ impl Sound {
     /// One packet from the phone.
     pub fn packet(&self, data: &[u8]) {
         let input = &mut *self.input.lock().unwrap();
+        let asleep = self.shared.asleep.load(Relaxed);
+        if asleep && input.tap.is_none() {
+            return;
+        }
         if input.decoder.is_none() {
             input.decoder = Decoder::aac().ok();
             input.errors = 0;
@@ -89,6 +125,9 @@ impl Sound {
         if let Some(tap) = &input.tap {
             tap.sound(&input.pcm);
         }
+        if asleep {
+            return;
+        }
         let mut waiting = self.shared.waiting.lock().unwrap();
         waiting.extend(&input.pcm);
         let extra = waiting.len().saturating_sub(WAITING);
@@ -99,6 +138,7 @@ impl Sound {
 impl Drop for Sound {
     fn drop(&mut self) {
         self.shared.halt.store(true, Relaxed);
+        self.wake();
     }
 }
 
@@ -152,12 +192,13 @@ fn play(shared: &Shared) -> Result<(), u32> {
             waveOutPrepareHeader(output.handle, header, HEADER);
             header.dwFlags |= WHDR_DONE;
         }
-        while !shared.halt.load(Relaxed) {
+        let mut gain = shared.gain();
+        while !shared.halt.load(Relaxed) && !shared.asleep.load(Relaxed) {
             for (header, buffer) in output.headers.iter_mut().zip(&mut buffers) {
                 if std::ptr::read_volatile(&raw const header.dwFlags) & WHDR_DONE == 0 {
                     continue;
                 }
-                fill(shared, buffer);
+                fill(shared, buffer, &mut gain);
                 header.dwFlags &= !WHDR_DONE;
                 let code = waveOutWrite(output.handle, header, HEADER);
                 if code != 0 {
@@ -170,8 +211,10 @@ fn play(shared: &Shared) -> Result<(), u32> {
     Ok(())
 }
 
-/// The next 10 ms, or silence.
-fn fill(shared: &Shared, block: &mut [i16; BLOCK]) {
+/// The next 10 ms, or silence. `gain` is that of the block before.
+fn fill(shared: &Shared, block: &mut [i16; BLOCK], gain: &mut f32) {
+    let to = shared.gain();
+    let from = std::mem::replace(gain, to);
     let mut waiting = shared.waiting.lock().unwrap();
     if waiting.len() < BLOCK {
         block.fill(0);
@@ -180,7 +223,12 @@ fn fill(shared: &Shared, block: &mut [i16; BLOCK]) {
     for (to, from) in block.iter_mut().zip(waiting.drain(..BLOCK)) {
         *to = from;
     }
-    if shared.muted.load(Relaxed) {
-        block.fill(0);
+    // At full volume the samples stay as the phone has sent them.
+    if (from, to) != (1.0, 1.0) {
+        for (i, both) in block.chunks_exact_mut(2).enumerate() {
+            // Little by little, so that nothing crackles while the slider moves.
+            let now = from + (to - from) * (i + 1) as f32 / (BLOCK / 2) as f32;
+            both.iter_mut().for_each(|sample| *sample = (*sample as f32 * now).round() as i16);
+        }
     }
 }

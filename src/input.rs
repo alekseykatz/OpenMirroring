@@ -132,6 +132,17 @@ impl Input {
         self.contact(false, start, PRESSED);
     }
 
+    /// Lifts a finger that has not moved, so that the phone takes it neither for a tap nor for a swipe to the side: a
+    /// little way up or down and back only scrolls.
+    pub fn let_go(&mut self) {
+        let Some(Touch { start, .. }) = self.touch.take() else { return };
+        let way = if start.1 < 0.5 { 0.04 } else { -0.04 };
+        for share in [0.3, 0.6, 0.9, 1.0, 0.7, 0.4, 0.2, 0.0] {
+            self.contact(true, (start.0, start.1 + way * share), STEP);
+        }
+        self.contact(false, start, PRESSED);
+    }
+
     /// Where the finger was put down, and whether it is still there.
     pub fn start(&self) -> Option<((f64, f64), bool)> {
         self.touch.as_ref().map(|t| (t.start, !t.moved))

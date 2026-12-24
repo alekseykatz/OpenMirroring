@@ -167,6 +167,36 @@ pub fn tool_button(p: &Painter, r: Rect, name: Icon, c: Colour, dark: bool, touc
     icon(p, name, rect(x - half, y - half, 2.0 * half, 2.0 * half), c, 1.6);
 }
 
+/// How large the slider for the volume is.
+pub const LEVEL: (f32, f32) = (196.0, 38.0);
+
+/// The part of it on which the knob goes.
+pub fn track(r: Rect) -> Rect {
+    rect(r.x + 42.0, r.centre().1 - 2.5, r.w - 106.0, 5.0)
+}
+
+/// The slider for the volume, in percent.
+pub fn level(p: &Painter, r: Rect, volume: u32, silent: bool) {
+    let dark = is_dark();
+    let (body, line, ink) = plate(dark);
+    let round = r.h / 2.0;
+    p.shadow(r, round, 12.0, 90, 3.0);
+    p.round(r, round, body);
+    p.round_line(r.grown(-0.5), round, line, 1.0);
+    let y = r.centre().1;
+    icon(p, if silent { Icon::Mute } else { Icon::Speaker }, rect(r.x + 13.0, y - 9.0, 18.0, 18.0), ink, 1.6);
+    let track = track(r);
+    p.round(track, track.h / 2.0, veil(dark, 46));
+    let knob = track.x + track.w * volume as f32 / 100.0;
+    if volume > 0 {
+        let c = if silent { ink.alpha(120) } else { BLUE };
+        p.round(rect(track.x, track.y, knob - track.x, track.h), track.h / 2.0, c);
+    }
+    p.shadow(rect(knob - 7.5, y - 7.5, 15.0, 15.0), 7.5, 4.0, 110, 1.0);
+    p.dot((knob, y), 7.5, WHITE);
+    p.text(rect(r.right() - 56.0, r.y, 42.0, r.h - 1.0), &format!("{volume} %"), 12.0, 600, ink, Align::Right);
+}
+
 /// Ends a recording: the white square on red.
 pub fn stop_button(p: &Painter, r: Rect, touch: Touch) {
     let red = ALARM.mix(rgb(0xFF6A6E), touch.over).mix(rgb(0xC9343A), touch.press);

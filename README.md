@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.3"></a>
+  <a href="../../releases/latest"><img src="docs/download-dark.svg" alt="download openmirroring 1.4"></a>
 </p>
 
 <p align="center">
@@ -37,6 +37,8 @@
 - full screen and always on top
 - video is decoded by the graphics card, or by the processor if the card can't
 - the iphone's own screen can go dark while you use it from the pc
+- volume slider under the sound button, it leaves the windows volume alone
+- the app can close to the tray: the iphone stays connected and the pc has almost nothing to do
 
 ### mouse and keyboard
 
@@ -54,9 +56,10 @@
 ### clipboard and files
 
 - text and pictures are copied both ways by themselves
+- copy videos, documents or several photos on the iphone and paste them on the pc with ctrl + v
 - what a password manager marks as private stays on the pc
 - drop files onto the window to paste them on the iphone, up to 200 mb at once
-- drag a photo or a file out of photos or files onto the desktop or into an open folder
+- drag photos, videos and files out of photos and files onto the desktop or into an open folder. select several there and all of them come along
 
 ### screenshots and recording
 
@@ -91,7 +94,7 @@ the full list by version is in [releases](../../releases).
 | --- | --- |
 | the iphone's screen and sound | go straight to your pc over wi-fi, no cloud |
 | screen recordings | on your pc, in videos → openmirroring |
-| settings, log and pairing keys | on your pc, in `%LOCALAPPDATA%\OpenMirroring` |
+| settings, log, pairing keys and the files you copied last on the iphone | on your pc, in `%LOCALAPPDATA%\OpenMirroring` |
 | the passcode, if you turn on auto-entry | in the same folder, encrypted by windows for your account |
 
 the app collects nothing and has no server of its own. it needs the internet only for two things: to prepare the iphone it downloads apple's developer disk image [from github](https://github.com/doronz88/DeveloperDiskImage) and gets a signature for it from apple, and once a day it asks github whether there is a newer version. it tells nothing about you or your iphone there. to turn the daily check off, set "updates": false in `%LOCALAPPDATA%\OpenMirroring\viewer.json`.

@@ -17,6 +17,7 @@ pub mod search;
 mod shrink;
 pub mod surface;
 pub mod tile;
+mod tray;
 
 use crate::net::hid::Button;
 
@@ -25,6 +26,11 @@ use crate::net::hid::Button;
 pub enum Act {
     // the window
     Close,
+    /// Closes the window only: an icon beside the clock is left, and the phone stays connected.
+    ToTray,
+    FromTray,
+    /// Whether the button that closes the window does that.
+    UseTray,
     Minimize,
     Full,
     Pin,

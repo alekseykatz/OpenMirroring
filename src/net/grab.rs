@@ -36,6 +36,9 @@ pub(super) const KINDS: [(&str, &str); 36] = [
     ("public.comma-separated-values-text", "csv"), ("public.utf8-plain-text", "txt"),
 ];
 const FILMS: [&str; 3] = ["mp4", "mov", "m4v"];
+/// Alone they are no files but something to look at or to read.
+const PICTURES: [&str; 9] = ["jpg", "png", "gif", "webp", "heic", "heif", "tif", "dng", "bmp"];
+const WORDS: [&str; 3] = ["txt", "json", "csv"];
 const MOST: usize = 100;
 /// From this size on the user wants to know how far it is.
 const LARGE: usize = 2 << 20;
@@ -87,8 +90,30 @@ fn is_film(item: &PasteboardItem) -> bool {
 }
 
 /// Whether a film was copied. Photos may still be preparing it.
-pub fn film((_, snapshot): &Copied) -> bool {
+pub fn film(snapshot: &PasteboardSnapshot) -> bool {
     snapshot.items.iter().any(is_film)
+}
+
+/// Whether files were copied: a film, a document, or several of them or of photos at once. One photo alone is a picture
+/// for Windows and not a file.
+pub fn files(snapshot: &PasteboardSnapshot) -> bool {
+    let several = snapshot.items.len() > 1;
+    let file = |item: &PasteboardItem| {
+        let kinds = kinds(item);
+        let Some((kind, ending)) = best(&kinds) else { return false };
+        // The app Files says so itself.
+        let own = kinds.iter().map(|kind| kind.to_lowercase()).any(|kind| kind.contains("fpitem") || kind.contains("documentmanager"));
+        let words = kinds.contains(&"public.utf8-plain-text") || WORDS.contains(&ending.as_str());
+        let picture = PICTURES.contains(&ending.as_str());
+        // Behind a text there may be a document as well, but a photo brings its JPEG along.
+        is_film(item) || (several || !picture) && (own || !words && (picture || kind == kinds[0]))
+    };
+    !snapshot.items.is_empty() && snapshot.items.iter().all(file)
+}
+
+/// The name of whoever reports an error. It looks like "com.apple.something".
+fn plain(name: &str) -> bool {
+    name.len() < 80 && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
 
 /// The content in an answer of the phone.
@@ -115,7 +140,10 @@ fn announced(reply: &Value) -> Option<usize> {
 fn outline(reply: &Value) -> String {
     match reply {
         Value::Dictionary(d) => {
-            let parts: Vec<_> = d.iter().map(|(key, value)| format!("{key}: {}", outline(value))).collect();
+            let parts: Vec<_> = d.iter().map(|(key, value)| match value {
+                Value::String(name) if key == "domain" && plain(name) => format!("{key}: {name}"),
+                _ => format!("{key}: {}", outline(value)),
+            }).collect();
             format!("{{{}}}", parts.join(", "))
         }
         Value::Array(list) => format!("[{}]", list.iter().map(outline).collect::<Vec<_>>().join(", ")),
@@ -174,9 +202,15 @@ impl Clipboard {
         loop {
             let snapshot = within(8.0, async {
                 Ok(client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::AllPromised).await?)
-            }).await?;
-            if snapshot.change_count.is_some() && snapshot.change_count != before {
-                return Ok(Some((client, snapshot)));
+            }).await;
+            match snapshot {
+                Ok(snapshot) if snapshot.change_count.is_some() && snapshot.change_count != before => {
+                    return Ok(Some((client, snapshot)));
+                }
+                Ok(_) => {}
+                // While the phone prepares a film it may not answer, and a late answer must not be taken for the next.
+                Err(_) if Instant::now() < deadline => client = within(6.0, self.phone.client()).await?,
+                Err(fail) => return Err(fail),
             }
             if Instant::now() > deadline {
                 return Ok(None);
@@ -189,13 +223,25 @@ impl Clipboard {
     /// is asked for again until the patience is over.
     pub async fn save(&self, copied: Copied, folder: &Path, patience: Duration) -> Res<Vec<PathBuf>> {
         // Both at once, because Photos may drop a film that is not taken soon.
-        let change = copied.1.change_count;
-        let (files, names) = tokio::join!(self.contents(copied, folder, patience), self.names(change));
-        let names = names.unwrap_or_else(|fail| {
+        let names = self.names(copied.1.change_count);
+        let contents = self.contents(copied, folder, patience);
+        tokio::pin!(names, contents);
+        let mut told = None;
+        let files = loop {
+            tokio::select! {
+                files = &mut contents => break files?,
+                names = &mut names, if told.is_none() => told = Some(names),
+            }
+        };
+        if told.is_none() && !files.is_empty() {
+            // A phone that is busy with a film may not answer for long, and the file is here already.
+            told = tokio::time::timeout(Duration::from_millis(1500), names).await.ok();
+        }
+        let names = told.unwrap_or(Ok(Vec::new())).unwrap_or_else(|fail| {
             crate::log!("grab", "no names: {}", fail.short());
             Vec::new()
         });
-        Ok(files?.into_iter().map(|(place, path)| {
+        Ok(files.into_iter().map(|(place, path)| {
             let ending = path.extension().unwrap_or_default().to_string_lossy().into_owned();
             let better = names.get(place).and_then(Option::as_ref).and_then(|name| names::clean(name, &ending));
             let better = better.map(|stem| free(folder, &stem, &ending)).filter(|better| std::fs::rename(&path, better).is_ok());
@@ -250,36 +296,51 @@ impl Clipboard {
 
     async fn contents(&self, (mut client, mut snapshot): Copied, folder: &Path, patience: Duration) -> Res<Vec<(usize, PathBuf)>> {
         std::fs::create_dir_all(folder)?;
-        let deadline = Instant::now() + patience;
-        let (mut files, count) = (Vec::new(), snapshot.items.len());
-        for place in 0..count.min(MOST) {
+        let begun = Instant::now();
+        let deadline = begun + patience;
+        let (mut files, count, mut tries) = (Vec::new(), snapshot.items.len(), 0);
+        'items: for place in 0..count.min(MOST) {
             let mut first = true;
             loop {
                 let item = &snapshot.items[place];
-                if let Some(path) = self.save_one(&mut client, item, folder, first, (place, count.min(MOST))).await? {
-                    files.push((place, path));
-                    break;
-                }
-                if !is_film(item) || Instant::now() >= deadline {
-                    break;
+                let last = !is_film(item) || Instant::now() >= deadline;
+                tries += 1;
+                match self.save_one(&mut client, item, folder, (first, last), (place, count.min(MOST))).await {
+                    Ok(Some(path)) => {
+                        files.push((place, path));
+                        break;
+                    }
+                    Ok(None) if last => break,
+                    Ok(None) if first => (self.events)(Event::Preparing(true)),
+                    Ok(None) => {}
+                    Err(fail) if last => return Err(fail),
+                    Err(fail) => {
+                        // Photos puts the film there anew when it is ready, and then the one before is gone.
+                        crate::log!("grab", "once more: {}", fail.short());
+                        client = within(6.0, self.phone.client()).await?;
+                    }
                 }
                 first = false;
-                sleep(Duration::from_millis(700)).await;
-                // Photos may put it there anew when it is ready.
+                sleep(Duration::from_millis(400)).await;
                 let again = within(8.0, async {
                     Ok(client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::AllPromised).await?)
-                }).await?;
-                if again.items.len() == count && is_film(&again.items[place]) {
-                    snapshot = again;
+                }).await;
+                match again {
+                    Ok(again) if again.items.len() == count && is_film(&again.items[place]) => snapshot = again,
+                    // Something else was copied in the meantime.
+                    Ok(_) => break 'items,
+                    // The answer could still come, so this connection is of no use any more.
+                    Err(_) => client = within(6.0, self.phone.client()).await?,
                 }
             }
         }
-        crate::log!("grab", "{} of {count} saved", files.len());
+        crate::log!("grab", "{} of {count} saved after {} ms, {tries} tries", files.len(), begun.elapsed().as_millis());
         Ok(files)
     }
 
-    async fn save_one(&self, client: &mut PasteboardServiceClient<Wire>, item: &PasteboardItem, folder: &Path, tell: bool,
-        turn: (usize, usize)) -> Res<Option<PathBuf>> {
+    /// `tell`: the answer of the phone is worth a line in the log. `last`: there will be no other try.
+    async fn save_one(&self, client: &mut PasteboardServiceClient<Wire>, item: &PasteboardItem, folder: &Path,
+        (tell, last): (bool, bool), turn: (usize, usize)) -> Res<Option<PathBuf>> {
         let forms = forms(&kinds(item));
         if forms.is_empty() {
             crate::log!("grab", "unknown kinds: {}", kinds(item).join(" "));
@@ -308,10 +369,10 @@ impl Clipboard {
                 return Ok(Some(path));
             }
         }
-        if !is_film(item) {
+        if !is_film(item) || !last {
             return Ok(None);
         }
-        // What is not handed over by itself may come along with the list.
+        // What is not handed over by itself may come along with the list. That keeps the phone busy for seconds.
         let list = within(LONG, async {
             Ok(client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::PromiseSecondary).await?)
         }).await?;
@@ -366,5 +427,8 @@ impl Clipboard {
     /// While this is on, nothing copied on the phone goes to Windows by itself.
     pub fn hush(&self, quiet: bool) {
         self.quiet.store(quiet, Relaxed);
+        if quiet {
+            self.stop();
+        }
     }
 }

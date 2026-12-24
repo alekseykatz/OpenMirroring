@@ -40,6 +40,10 @@ pub enum Event {
     Notice(&'static str),
     /// Something from the phone's clipboard.
     Clip(Clip),
+    /// A film was copied there and is on its way, or not any more because of something newer. Then the files, none when
+    /// that did not work.
+    Copying(bool),
+    Files(Vec<PathBuf>),
     /// True when something should have gone there by itself.
     ClipFailed(bool),
     /// The app that has come to the front, empty for the home screen. None: the phone does not tell it any more.
@@ -54,6 +58,8 @@ pub enum Event {
     Opened(bool),
     /// How much of the files is on its way already, in percent. Only for large ones.
     Share(u32),
+    /// The phone needs a while before it hands over what was asked for. False when it has not even copied it yet.
+    Preparing(bool),
     /// Files taken from the phone, none when nothing was copied there.
     Grabbed(Vec<PathBuf>),
     /// Files are on the clipboard of the phone, or the reason why not.

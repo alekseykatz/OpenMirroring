@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 use openmirroring::config::Config;
 use openmirroring::net::update;
 use openmirroring::{lang, log, paths, remove, ui::app};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, MB_ICONERROR, MB_OK, MessageBoxW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK,
+    MessageBoxW, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -34,6 +35,14 @@ fn already_running(updated: bool) -> bool {
             std::thread::sleep(Duration::from_millis(100));
         }
         if let Ok(window) = FindWindowW(PCWSTR::null(), app::TITLE) {
+            if !IsWindowVisible(window).as_bool() {
+                // It is in the tray, and comes back by itself.
+                let mut process = 0;
+                GetWindowThreadProcessId(window, Some(&mut process));
+                let _ = AllowSetForegroundWindow(process);
+                let _ = PostMessageW(Some(window), app::OPEN, WPARAM(0), LPARAM(0));
+                return true;
+            }
             if IsIconic(window).as_bool() {
                 let _ = ShowWindow(window, SW_RESTORE);
             }

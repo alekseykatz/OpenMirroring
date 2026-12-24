@@ -1,5 +1,6 @@
 //! The clipboard of the iPhone. What is copied on one side comes to the other by itself.
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -8,11 +9,12 @@ use idevice::core_device::{
     PasteboardSnapshot, UTI_PNG,
 };
 use idevice::notification_proxy::NotificationProxyClient;
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep};
 
-use super::grab::{KINDS, kinds};
+use super::grab::{self, Copied, KINDS, kinds};
 use super::phone::{Phone, Wire};
-use super::session::Events;
+use super::session::{Event, Events};
 use super::{Fail, Res, within};
 
 const CHANGED: &str = "com.apple.pasteboard.notify.changed";
@@ -24,6 +26,10 @@ const IMAGES: [&str; 6] = ["public.png", "public.jpeg", "public.heic", "public.t
 /// These bring a small picture along, which is not what was copied.
 const FILES: [&str; 11] = ["mp4", "mov", "m4v", "pdf", "docx", "xlsx", "pptx", "zip", "mp3", "m4a", "wav"];
 const ECHO: Duration = Duration::from_secs(3);
+/// Photos may put the same there once more, so long after it was taken with the mouse.
+const TWICE: Duration = Duration::from_secs(15);
+/// Photos prepares a film before it hands it over, a long one for longer.
+pub(super) const PREPARING: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clip {
     Text(String),
@@ -52,6 +58,14 @@ pub struct Clipboard {
     marks: Mutex<Marks>,
     /// Held while something is put there, so that it is not taken for something new.
     turn: tokio::sync::Mutex<()>,
+    /// Files on their way to the clipboard of Windows, and when some were taken with the mouse.
+    files: Mutex<Option<AbortHandle>>,
+    taken: Mutex<Option<Instant>>,
+}
+
+/// Where the last files that were copied lie for as long as somebody may paste them.
+pub fn folder() -> PathBuf {
+    crate::paths::data_dir().join("clipboard")
 }
 
 pub(super) fn inline<'a>(item: &'a PasteboardItem, kind: &str) -> Option<&'a [u8]> {
@@ -96,6 +110,7 @@ impl Clipboard {
     pub fn new(phone: Phone, events: Events) -> Self {
         Clipboard {
             phone, events, percent: AtomicU32::new(0), quiet: AtomicBool::new(false), sent: Mutex::default(), marks: Mutex::default(), turn: Default::default(),
+            files: Mutex::default(), taken: Mutex::default(),
         }
     }
 
@@ -166,9 +181,50 @@ impl Clipboard {
         count.is_none() || count != marks.seen && count != marks.ours
     }
 
+    /// Files were taken with the mouse.
+    pub(super) fn took(&self) {
+        *self.taken.lock().unwrap() = Some(Instant::now());
+    }
+
+    pub(super) fn stop(&self) {
+        if let Some(files) = self.files.lock().unwrap().take().filter(|files| !files.is_finished()) {
+            files.abort();
+            (self.events)(Event::Copying(false));
+        }
+    }
+
+    /// Fetches the files that were copied, while the phone can be used. The Copying and the Files event tell of it.
+    fn bring(self: &Arc<Self>, copied: Copied) {
+        self.stop();
+        let (clipboard, events) = (self.clone(), self.events.clone());
+        events(Event::Copying(true));
+        let task = tokio::spawn(async move {
+            let files = clipboard.save(copied, &folder(), PREPARING).await;
+            if let Err(fail) = &files {
+                crate::log!("clipboard", "{}", fail.short());
+            }
+            events(Event::Files(files.unwrap_or_default()));
+        });
+        *self.files.lock().unwrap() = Some(task.abort_handle());
+    }
+
+    /// The same because the user wants it now. False when there are no files.
+    pub async fn files(self: &Arc<Self>) -> Res<bool> {
+        let copied = within(8.0, async {
+            let mut client: PasteboardServiceClient<Wire> = self.phone.client().await?;
+            let snapshot = client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::AllPromised).await?;
+            Ok((client, snapshot))
+        }).await?;
+        let files = grab::files(&copied.1);
+        if files {
+            self.bring(copied);
+        }
+        Ok(files)
+    }
+
     /// Reports everything copied on the phone from now on. Returns when the connection breaks; the next call begins
     /// with what was copied in between.
-    pub async fn watch(&self, copied: impl Fn(Clip) + Send + Sync, ready: impl FnOnce() + Send) -> Res<()> {
+    pub async fn watch(self: &Arc<Self>, copied: impl Fn(Clip) + Send + Sync, ready: impl FnOnce() + Send) -> Res<()> {
         let mut news: NotificationProxyClient = self.phone.client().await?;
         news.observe_notification(CHANGED).await?;
         ready();
@@ -181,7 +237,7 @@ impl Clipboard {
         }
     }
 
-    async fn look(&self, copied: &(impl Fn(Clip) + Send + Sync)) -> Res<()> {
+    async fn look(self: &Arc<Self>, copied: &(impl Fn(Clip) + Send + Sync)) -> Res<()> {
         let _turn = self.turn.lock().await;
         if self.quiet.load(Relaxed) {
             return Ok(());
@@ -189,6 +245,14 @@ impl Clipboard {
         let mut client: PasteboardServiceClient<Wire> = self.phone.client().await?;
         let snapshot = client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::AllPromised).await?;
         if !self.is_new(snapshot.change_count) {
+            return Ok(());
+        }
+        self.stop();
+        if grab::files(&snapshot) {
+            self.marks.lock().unwrap().seen = snapshot.change_count;
+            if self.taken.lock().unwrap().is_none_or(|taken| taken.elapsed() > TWICE) {
+                self.bring((client, snapshot));
+            }
             return Ok(());
         }
         let clip = Self::fetch(&mut client, &snapshot).await?;

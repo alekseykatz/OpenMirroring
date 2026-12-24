@@ -13,6 +13,9 @@ use crate::board::Pixels;
 /// "Copy" in the languages that this program speaks, as iOS writes it.
 pub const COPY: [&str; 3] = ["Copy", "Скопировать", "Копировать"];
 
+/// What stands between the buttons at the bottom of Photos while something is selected there.
+pub const SELECTED: [&str; 5] = ["Selected", "Выбранные", "выбранные", "Выбрано", "выбрано"];
+
 /// How well a line fits, and which of its words it is. An entry of its own is better than a part of a longer line.
 fn rate(line: &[String], wanted: &[&str]) -> Option<(u8, usize)> {
     let plain = |word: &String| word.trim_matches(|c: char| !c.is_alphanumeric()).to_string();

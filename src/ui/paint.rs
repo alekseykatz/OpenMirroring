@@ -292,6 +292,15 @@ impl Kit {
         self.pixels(&whole).ok()
     }
 
+    /// The same, but small and quick: enough to see what is marked there.
+    pub fn glimpse(&self, picture: &Picture) -> Option<Pixels> {
+        let k = 400.0 / picture.size.0.min(picture.size.1).max(1) as f32;
+        let (w, h) = ((picture.size.0 as f32 * k).round(), (picture.size.1 as f32 * k).round());
+        let image = self.source(picture)?;
+        let whole = self.offscreen(w as u32, h as u32, 1.0, |p| p.picture(&image, picture, rect(0.0, 0.0, w, h))).ok()?;
+        self.pixels(&whole).ok()
+    }
+
     pub fn path(&self) -> Path {
         let geometry = unsafe { self.factory.CreatePathGeometry() }.expect("a path");
         let sink = unsafe { geometry.Open() }.expect("a new path");

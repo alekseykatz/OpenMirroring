@@ -12,7 +12,7 @@ use tokio::sync::mpsc::Receiver;
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep};
 
-use super::clipboard::{Clip, Clipboard};
+use super::clipboard::{Clip, Clipboard, PREPARING};
 use super::grab::{self, Copied};
 use super::language::{self, Heard};
 use super::lock;
@@ -115,8 +115,9 @@ pub enum Command {
     /// Takes what is on the phone's clipboard.
     Take,
     /// Lets the app on the screen copy what it shows and saves that as files in this folder. When there is nothing
-    /// to copy, `open` opens the photo under the finger first, and `close` leaves it again.
-    Grab { folder: PathBuf, open: Vec<Queued>, close: Vec<Queued> },
+    /// to copy, `open` opens the photo under the finger first, and `close` leaves it again. `wait`: a photo
+    /// is there within the first time, in milliseconds, and a film within the second one, in seconds.
+    Grab { folder: PathBuf, open: Vec<Queued>, close: Vec<Queued>, wait: (u64, u64) },
     /// The same, but these touches press "Copy" in a menu of the app.
     GrabBy { folder: PathBuf, touches: Vec<Queued> },
     /// Opens the locked phone with its code. `home`: it has a home button. `lit`: somebody has just
@@ -362,9 +363,11 @@ impl Worker {
                 }
             }
             Command::Take => {
-                match self.clipboard.read().await? {
-                    Some(clip) => (self.events)(Event::Clip(clip)),
-                    None => return Err(Fail::Text("На iPhone нет текста или картинки")),
+                if !self.clipboard.files().await? {
+                    match self.clipboard.read().await? {
+                        Some(clip) => (self.events)(Event::Clip(clip)),
+                        None => return Err(Fail::Text("На iPhone нет текста или картинки")),
+                    }
                 }
                 Ok(())
             }
@@ -372,7 +375,7 @@ impl Worker {
                 self.clipboard.write(&clip).await?;
                 if by_itself { Ok(()) } else { Err(Fail::Text("Скопировано на iPhone")) }
             }
-            Command::Grab { folder, open, close } => {
+            Command::Grab { folder, open, close, wait } => {
                 self.clipboard.hush(true);
                 let before = self.clipboard.changes().await;
                 // An open photo, or several that are selected.
@@ -385,67 +388,27 @@ impl Worker {
                 // Only for this short time other touches have to wait: they would open something else.
                 if opened {
                     self.touches(open).await?;
-                    // While the photo is still opening, the keys may go nowhere.
-                    for pause in [450, 0, 0, 0] {
-                        sleep(millis(pause)).await;
+                    sleep(millis(450)).await;
+                    // While the photo is still opening, the keys may go nowhere. A film is prepared for some seconds,
+                    // and asking again and again would only make Photos do that more than once.
+                    for wait in [500, 800] {
                         self.copy().await?;
-                        copied = self.clipboard.changed(before, millis(500)).await?;
+                        copied = self.clipboard.changed(before, millis(wait)).await?;
                         if copied.is_some() {
                             break;
                         }
                     }
-                    // Photos needs a moment to prepare a film, and may drop it when the film is closed too early.
-                    let mut film = None;
-                    for _ in 0..3 {
-                        let Some(found) = copied.take_if(|copied| grab::film(copied)) else { break };
-                        let (clipboard, folder, now) = (self.clipboard.clone(), folder.clone(), found.1.change_count);
-                        let mut task = tokio::spawn(async move { clipboard.save(found, &folder, Duration::ZERO).await });
-                        match tokio::time::timeout(millis(2500), &mut task).await {
-                            // It is coming, and the phone can be used meanwhile.
-                            Err(_) => {
-                                film = Some(task);
-                                break;
-                            }
-                            Ok(Ok(Ok(files))) if !files.is_empty() => {
-                                film = Some(tokio::spawn(async move { Ok(files) }));
-                                break;
-                            }
-                            _ => {}
-                        }
-                        sleep(millis(500)).await;
-                        self.copy().await?;
-                        copied = self.clipboard.changed(now, millis(700)).await?;
-                        if copied.is_none() {
-                            copied = self.clipboard.changed(before, Duration::ZERO).await?;
-                        }
-                    }
                     self.touches(close).await?;
-                    if let Some(film) = film {
-                        crate::log!("grab", "copied: true, a film");
-                        self.clipboard.mine(self.clipboard.changes().await);
-                        let clipboard = self.clipboard.clone();
-                        self.finish(async move {
-                            if let Ok(Ok(files)) = film.await
-                                && !files.is_empty()
-                            {
-                                return Ok(files);
-                            }
-                            match clipboard.changed(before, Duration::ZERO).await? {
-                                Some(copied) => clipboard.save(copied, &folder, Duration::from_secs(60)).await,
-                                None => Ok(Vec::new()),
-                            }
-                        });
-                        return Ok(());
-                    }
                 }
-                self.collect(before, copied, opened, folder);
+                // What Photos has begun to prepare comes even after the film was closed.
+                self.collect(before, copied, if opened { (0, 45) } else { wait }, folder);
                 Ok(())
             }
             Command::GrabBy { folder, touches } => {
                 self.clipboard.hush(true);
                 let before = self.clipboard.changes().await;
                 self.touches(touches).await?;
-                self.collect(before, None, false, folder);
+                self.collect(before, None, (2500, 0), folder);
                 Ok(())
             }
             Command::Unlock { code, home, lit } => {
@@ -560,20 +523,29 @@ impl Worker {
         Ok(())
     }
 
-    /// Waits for what the app copies and fetches it. From here on the phone can be used, however long it takes.
-    fn collect(&self, before: Option<i64>, mut copied: Option<Copied>, opened: bool, folder: PathBuf) {
-        let clipboard = self.clipboard.clone();
+    /// Waits for what the app copies and fetches it. From here on the phone can be used, however long it takes. A photo
+    /// is there within the first time, in milliseconds, and a film within the second one, in seconds.
+    fn collect(&self, before: Option<i64>, mut copied: Option<Copied>, (short, long): (u64, u64), folder: PathBuf) {
+        let (clipboard, events, begun) = (self.clipboard.clone(), self.events.clone(), Instant::now());
         self.finish(async move {
-            // The list of a film that could not be had is still there, but it is not a new copy.
             if copied.is_none() {
-                copied = clipboard.changed(before, millis(if opened { 0 } else { 2500 })).await?;
+                copied = clipboard.changed(before, millis(short)).await?;
             }
-            crate::log!("grab", "copied: {}, opened: {opened}", copied.is_some());
-            clipboard.mine(copied.as_ref().and_then(|(_, snapshot)| snapshot.change_count));
-            match copied {
-                Some(copied) => clipboard.save(copied, &folder, Duration::from_secs(60)).await,
-                None => Ok(Vec::new()),
+            if copied.is_none() && long > 0 {
+                events(Event::Preparing(false));
+                copied = clipboard.changed(before, Duration::from_secs(long)).await?;
             }
+            let film = copied.as_ref().is_some_and(|(_, snapshot)| grab::film(snapshot));
+            crate::log!("grab", "copied: {}, a film: {film}, after {} ms", copied.is_some(), begun.elapsed().as_millis());
+            let Some(copied) = copied else { return Ok(Vec::new()) };
+            clipboard.mine(copied.1.change_count);
+            let several = copied.1.items.len() > 1;
+            let files = clipboard.save(copied, &folder, PREPARING).await;
+            if film || several {
+                clipboard.took();
+                clipboard.mine(clipboard.changes().await);
+            }
+            files
         });
     }
 

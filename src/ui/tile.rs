@@ -237,6 +237,48 @@ pub fn item(p: &Pixels, at: (f64, f64)) -> Option<Rect> {
     fits.then(|| rect((low.0 as usize * cell) as f32, (low.1 as usize * cell) as f32, wide as f32, high as f32))
 }
 
+/// The blue ticks on what is selected: their middles, in shares of the width and the height. For a small picture.
+pub fn ticks(p: &Pixels) -> Vec<(f64, f64)> {
+    let (w, h) = (p.width as usize, p.height as usize);
+    let colour = |i: usize| (p.data[i * 4 + 2], p.data[i * 4 + 1], p.data[i * 4]);
+    let mut blue: Vec<bool> = (0..w * h).map(|i| {
+        let (r, g, b) = colour(i);
+        r < 70 && (90..=175).contains(&g) && b > 195
+    }).collect();
+    let size = w.min(h) as f32;
+    let (mut ticks, mut open) = (Vec::new(), Vec::new());
+    for first in 0..w * h {
+        if !std::mem::take(&mut blue[first]) {
+            continue;
+        }
+        open.push(first);
+        let (mut count, mut low, mut high) = (0, (w, h), (0, 0));
+        while let Some(i) = open.pop() {
+            let (x, y) = (i % w, i / w);
+            count += 1;
+            (low, high) = ((low.0.min(x), low.1.min(y)), (high.0.max(x), high.1.max(y)));
+            let beside = [(x > 0).then(|| i - 1), (x + 1 < w).then_some(i + 1), (y > 0).then(|| i - w), (y + 1 < h).then_some(i + w)];
+            open.extend(beside.into_iter().flatten().filter(|next| std::mem::take(&mut blue[*next])));
+        }
+        let (wide, tall) = (high.0 + 1 - low.0, high.1 + 1 - low.1);
+        let fits = |length: usize| (0.03..0.062).contains(&(length as f32 / size));
+        if !fits(wide) || !fits(tall) || wide.abs_diff(tall) > 3 {
+            continue;
+        }
+        // Round, with something white in it.
+        let filled = count as f32 / (wide * tall) as f32;
+        let white = (low.1..=high.1).flat_map(|y| (low.0..=high.0).map(move |x| y * w + x)).filter(|i| {
+            let (r, g, b) = colour(*i);
+            let (x, y) = ((i % w) as f32 - (low.0 + high.0) as f32 / 2.0, (i / w) as f32 - (low.1 + high.1) as f32 / 2.0);
+            r.min(g).min(b) > 150 && x.hypot(y) < wide as f32 * 0.38
+        }).count() as f32 / (wide * tall) as f32;
+        if (0.5..0.8).contains(&filled) && white > 0.03 {
+            ticks.push(((low.0 + high.0 + 1) as f64 / 2.0 / w as f64, (low.1 + high.1 + 1) as f64 / 2.0 / h as f64));
+        }
+    }
+    ticks
+}
+
 /// This part of the picture.
 pub fn part(p: &Pixels, r: Rect) -> Pixels {
     let limit = |v: f32, most: u32| (v.max(0.0) as u32).min(most) as usize;

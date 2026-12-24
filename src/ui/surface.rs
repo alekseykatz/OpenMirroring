@@ -127,6 +127,10 @@ impl Surface {
 
     /// The window grows out of this place, in pixels, and becomes visible. Windows does it without drawing it again.
     pub fn appear(&self, from: (f32, f32)) {
+        if !motion::allowed() {
+            // It may have gone away while movements were still allowed.
+            let _ = unsafe { self.visual.SetEffect(None).and_then(|()| self.device.Commit()) };
+        }
         self.animate((0.0, 1.0), (0.93, 1.0), from, COME);
     }
 
