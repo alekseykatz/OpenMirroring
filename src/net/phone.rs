@@ -3,18 +3,20 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::windows::io::AsRawSocket;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use idevice::remote_pairing::{
-    PeerDevice, RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native,
+    PeerDevice, RemotePairingClient, RpPairingFile, RpPairingSocket, RpPairingSocketProvider, connect_tls_psk_tunnel_native,
 };
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::adapter::Adapter;
 use idevice::tcp::handle::{AdapterHandle, UdpSocketHandle};
-use idevice::{ReadWrite, RsdService};
+use idevice::{IdeviceError, ReadWrite, RsdService};
+use serde::Serialize;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::sleep;
 use windows::Win32::Networking::WinSock::{SOCKET, WSAIoctl};
 
@@ -23,7 +25,59 @@ use super::pair::{NAME, Pair};
 use super::{Fail, Res, within};
 
 pub type Wire = Box<dyn ReadWrite>;
-type Control = RemotePairingClient<RpPairingSocket<TcpStream>>;
+type Control = RemotePairingClient<Ear>;
+type Socket = RpPairingSocket<TcpStream>;
+type Later<'a, T> = Pin<Box<dyn Future<Output = Result<T, IdeviceError>> + Send + 'a>>;
+
+/// The connection the library talks through. It hears the number of a refusal, which the library keeps to itself.
+#[derive(Debug)]
+struct Ear {
+    socket: Socket,
+    refused: Arc<AtomicU8>,
+}
+
+impl RpPairingSocketProvider for Ear {
+    fn send_plain(&mut self, value: impl Serialize, number: usize) -> Later<'_, ()> {
+        self.socket.send_plain(value, number)
+    }
+
+    fn send_encrypted(&mut self, data: Vec<u8>, number: usize) -> Later<'_, ()> {
+        self.socket.send_encrypted(data, number)
+    }
+
+    fn recv_plain<'a>(&'a mut self) -> Later<'a, plist::Value> {
+        Box::pin(async move {
+            let message = self.socket.recv_plain().await?;
+            if let Some(number) = refusal(&message) {
+                self.refused.store(number, Relaxed);
+            }
+            Ok(message)
+        })
+    }
+
+    fn serialize_bytes(bytes: &[u8]) -> plist::Value {
+        Socket::serialize_bytes(bytes)
+    }
+
+    fn deserialize_bytes(value: plist::Value) -> Option<Vec<u8>> {
+        Socket::deserialize_bytes(value)
+    }
+}
+
+/// The number with which the phone refuses a pair: a list of kind, length and contents, where 7 is an error.
+fn refusal(message: &plist::Value) -> Option<u8> {
+    let data = ["event", "_0", "pairingData", "_0", "data"].iter().try_fold(message, |at, key| at.as_dictionary()?.get(key))?;
+    let bytes = Socket::deserialize_bytes(data.clone())?;
+    let mut rest = &bytes[..];
+    while let [kind, size, more @ ..] = rest {
+        let (contents, next) = more.split_at_checked(*size as usize)?;
+        if *kind == 7 {
+            return contents.first().copied();
+        }
+        rest = next;
+    }
+    None
+}
 
 #[derive(Default)]
 struct Offered {
@@ -46,13 +100,18 @@ pub struct Phone {
 /// How long to go on when the phone was there but has refused, and how much longer when it was not even found.
 const REFUSED: Duration = Duration::from_secs(15);
 const NOT_FOUND: Duration = Duration::from_secs(25);
+/// Before the phone is asked a second time whether it really does not know the pair.
+const ONCE_MORE: Duration = Duration::from_millis(1500);
+/// Somebody was there but hung up at once. An iPhone does that when the last pair was removed on it; it says nothing
+/// else about it, and it is not announced on the network any more.
+const HUNG_UP: i32 = -988;
 
 /// Finds one of the paired phones and connects to it. Returns the place of its pair in the list as well.
 ///
 /// When a connection ends, the phone changes its name on the network. For a quarter of a minute Windows then asks
 /// for the old one and gets no answer, while the phone is still at the old address. So go there at once.
 pub async fn connect(pairs: &[Pair]) -> Res<(Phone, usize)> {
-    let doors = Doors { pairs, alone: Mutex::default(), refusal: Default::default() };
+    let doors = Doors::new(pairs);
     tokio::select! {
         phone = doors.known() => Ok(phone),
         phone = doors.searched() => Ok(phone),
@@ -65,23 +124,82 @@ struct Doors<'a> {
     /// One attempt at a time, or there would be two tunnels.
     alone: Mutex<()>,
     refusal: std::sync::Mutex<Option<Fail>>,
+    signs: std::sync::Mutex<Vec<Sign>>,
+    /// Every pair is gone, there is nothing left to wait for.
+    all_gone: Notify,
 }
 
-impl Doors<'_> {
-    async fn knock(&self, index: usize, address: SocketAddr) -> Option<(Phone, usize)> {
-        let stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(address)).await.ok()?.ok()?;
+/// What speaks for it that the pair was removed on the phone.
+#[derive(Default, Clone)]
+struct Sign {
+    /// Where the phone itself was found. Then whoever else is at its old address does not count.
+    found: Vec<SocketAddr>,
+    /// How often in a row the pair was not known, and how often the phone hung up.
+    strange: u32,
+    hung_up: u32,
+}
+
+impl Sign {
+    fn note(&mut self, address: SocketAddr, fail: &Fail) {
+        if !self.found.is_empty() && !self.found.contains(&address) {
+            return;
+        }
+        match fail {
+            Fail::Stranger => self.strange += 1,
+            Fail::Link(HUNG_UP, _) => self.hung_up += 1,
+            _ => (self.strange, self.hung_up) = (0, 0),
+        }
+    }
+
+    /// Hanging up says less than an answer, so it has to go on for some eight seconds.
+    fn gone(&self) -> bool {
+        self.strange >= if self.found.is_empty() { 3 } else { 2 } || self.hung_up >= 5
+    }
+}
+
+impl<'a> Doors<'a> {
+    fn new(pairs: &'a [Pair]) -> Self {
+        let signs = std::sync::Mutex::new(vec![Sign::default(); pairs.len()]);
+        Doors { pairs, alone: Mutex::default(), refusal: Default::default(), signs, all_gone: Notify::new() }
+    }
+
+    async fn knock(&self, index: usize, address: SocketAddr) -> Res<(Phone, usize)> {
+        let result = self.enter(index, address).await;
+        if let Err(fail) = &result {
+            let mut signs = self.signs.lock().unwrap();
+            signs[index].note(address, fail);
+            if signs.iter().all(Sign::gone) {
+                self.all_gone.notify_one();
+            }
+        }
+        result
+    }
+
+    async fn enter(&self, index: usize, address: SocketAddr) -> Res<(Phone, usize)> {
+        let stream = within(3.0, async { Ok(TcpStream::connect(address).await?) }).await?;
         let _alone = self.alone.lock().await;
         // Boxed: the handshake is large, and two of them would not fit on the stack.
         match within(12.0, Box::pin(open(stream, address, &self.pairs[index].file))).await {
             Ok(phone) => {
                 self.pairs[index].remember(address);
-                Some((phone, index))
+                Ok((phone, index))
             }
             Err(fail) => {
                 crate::log!("net", "cannot connect: {}", fail.short());
-                *self.refusal.lock().unwrap() = Some(fail);
-                None
+                *self.refusal.lock().unwrap() = Some(fail.clone());
+                Err(fail)
             }
+        }
+    }
+
+    /// Goes to the phone itself, which was recognised on the network. If it does not know the pair, it is asked twice.
+    async fn visit(&self, index: usize, address: SocketAddr) -> Option<(Phone, usize)> {
+        match self.knock(index, address).await {
+            Err(Fail::Stranger) => {
+                sleep(ONCE_MORE).await;
+                self.knock(index, address).await.ok()
+            }
+            result => result.ok(),
         }
     }
 
@@ -90,7 +208,7 @@ impl Doors<'_> {
         for _ in 0..12 {
             for (index, pair) in self.pairs.iter().enumerate() {
                 if let Some(address) = pair.address()
-                    && let Some(phone) = self.knock(index, address).await
+                    && let Ok(phone) = self.knock(index, address).await
                 {
                     return phone;
                 }
@@ -107,8 +225,16 @@ impl Doors<'_> {
             match Search::start() {
                 Ok(mut search) => while let Ok(Some(found)) = tokio::time::timeout_at(end, search.found.recv()).await {
                     let Some(index) = self.pairs.iter().position(|p| belongs(&found, p)) else { continue };
+                    {
+                        let sign = &mut self.signs.lock().unwrap()[index];
+                        if sign.found.is_empty() {
+                            // Until now it was not certain who had answered.
+                            (sign.strange, sign.hung_up) = (0, 0);
+                        }
+                        sign.found.clone_from(&found.addresses);
+                    }
                     for address in &found.addresses {
-                        if let Some(phone) = self.knock(index, *address).await {
+                        if let Some(phone) = self.visit(index, *address).await {
                             return phone;
                         }
                     }
@@ -120,11 +246,23 @@ impl Doors<'_> {
     }
 
     async fn patience(&self) -> Fail {
-        sleep(REFUSED).await;
-        if self.refusal.lock().unwrap().is_none() {
-            sleep(NOT_FOUND).await;
+        let wait = async {
+            sleep(REFUSED).await;
+            if self.refusal.lock().unwrap().is_none() {
+                sleep(NOT_FOUND).await;
+            }
+        };
+        tokio::select! {
+            _ = wait => {}
+            _ = self.all_gone.notified() => {}
         }
-        self.refusal.lock().unwrap().take().unwrap_or_else(|| Fail::Link(-996, "the phone was not found".into()))
+        if self.signs.lock().unwrap().iter().any(Sign::gone) {
+            return Fail::Stranger;
+        }
+        match self.refusal.lock().unwrap().take() {
+            None | Some(Fail::Stranger) => Fail::Link(-996, "the phone was not found".into()),
+            Some(fail) => fail,
+        }
     }
 }
 
@@ -143,11 +281,33 @@ fn confirm_at_once(stream: &TcpStream) -> bool {
     }
 }
 
+/// Whether the other side ended the connection, which is something else than a network that does not work.
+fn hung_up(error: &IdeviceError) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(error, IdeviceError::Socket(error) if matches!(error.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof))
+}
+
 async fn open(stream: TcpStream, address: SocketAddr, keys: &RpPairingFile) -> Res<Phone> {
     stream.set_nodelay(true)?;
-    let mut control = RemotePairingClient::new(RpPairingSocket::new(stream), NAME);
-    control.attempt_pair_verify().await?;
-    control.validate_pairing(&mut keys.clone()).await?;
+    let refused = Arc::new(AtomicU8::new(0));
+    let mut control = RemotePairingClient::new(Ear { socket: Socket::new(stream), refused: refused.clone() }, NAME);
+    let greeted = control.attempt_pair_verify().await;
+    let checked = match greeted {
+        Ok(_) => control.validate_pairing(&mut keys.clone()).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = checked {
+        let number = refused.load(Relaxed);
+        if number != 0 {
+            crate::log!("net", "the pair was not accepted: {number}, error {}.{}", error.code(), error.sub_code());
+        }
+        return Err(match number {
+            0 if hung_up(&error) => Fail::Link(HUNG_UP, "the phone hung up".into()),
+            // Later, unavailable and busy.
+            0 | 3 | 6 | 7 => error.into(),
+            _ => Fail::Stranger,
+        });
+    }
     let port = control.create_tcp_listener().await?;
     let stream = TcpStream::connect(SocketAddr::new(address.ip(), port)).await;
     let stream = match (stream, address) {

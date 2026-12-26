@@ -102,6 +102,8 @@ const SLOW: &str = "Истекло время подключения. Прове
 const OCCUPIED: &str = "Закройте старый просмотр, камеру и запись звука на iPhone. Повторите подключение.";
 const NO_VIDEO: &str = "iPhone не прислал параметры видео. Остановите предыдущую трансляцию и повторите.";
 pub const NO_PAIR: &str = "Пары с iPhone ещё нет. Нажмите «Создать пару».";
+/// The phone is there, but the user has removed this computer on it.
+pub const UNPAIRED: &str = "На iPhone удалили пару с этим компьютером. Создайте её заново.";
 
 impl Session {
     /// `dimmed`: the last connection has left the phone turned down; inside is the brightness before.
@@ -208,6 +210,10 @@ impl Work {
                 end
             }
             Err(Fail::Text(text)) => Some(text),
+            Err(Fail::Stranger) => {
+                log!("session", "the pair was removed on the phone");
+                Some(UNPAIRED)
+            }
             Err(fail) => {
                 log!("session", "not connected: {}", fail.short());
                 Some(if matches!(fail, Fail::Link(-999, _)) { SLOW } else { RETRY })

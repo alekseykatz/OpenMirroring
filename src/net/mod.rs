@@ -33,6 +33,8 @@ pub enum Fail {
     Device(i64, String),
     /// The connection failed, with the error number of the library.
     Link(i32, String),
+    /// The phone does not know the pair.
+    Stranger,
     /// A sentence for the user.
     Text(&'static str),
 }
@@ -46,6 +48,7 @@ impl Fail {
             Fail::Busy => "busy".into(),
             Fail::Device(code, _) => format!("the phone refused ({code})"),
             Fail::Link(code, _) => format!("connection error {code}"),
+            Fail::Stranger => "the phone does not know this pair".into(),
             Fail::Text(text) => (*text).into(),
         }
     }

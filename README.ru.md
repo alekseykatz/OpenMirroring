@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="docs/download-dark.ru.svg" alt="скачать openmirroring 1.4"></a>
+  <a href="../../releases/latest"><img src="docs/download-dark.ru.svg" alt="скачать openmirroring 1.4.1"></a>
 </p>
 
 <p align="center">

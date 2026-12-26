@@ -60,7 +60,7 @@ use crate::net::front;
 use crate::net::grab;
 use crate::net::hid::{Button, Command, Press as Way};
 use crate::net::pair::{self, Stage};
-use crate::net::session::{Event, NO_PAIR, Outputs, Session};
+use crate::net::session::{Event, NO_PAIR, Outputs, Session, UNPAIRED};
 use crate::net::tools::{Job, Outcome};
 use crate::net::update;
 use crate::qr::{self, Found};
@@ -104,6 +104,8 @@ const MOST_IMAGE: usize = 25 << 20;
 const MOST_TEXT: usize = 4 << 20;
 /// How long a lost connection is tried again, in seconds.
 const PATIENCE: u64 = 30 * 60;
+/// After that the screen says that the phone does not answer, and offers to try at once.
+const SILENT: Duration = Duration::from_secs(30);
 /// The slider for the volume stays for so long without the mouse.
 const LINGER: Duration = Duration::from_millis(300);
 /// How long the phone stays locked before its code is typed.
@@ -1665,6 +1667,7 @@ impl App {
             State::Connecting => {
                 links = screens::draw(p, r, &Screen::Connecting {
                     name: &self.phone_name, phase: self.phase(), again: self.retry.is_some(),
+                    silent: self.retry.as_ref().is_some_and(|retry| retry.since.elapsed() > SILENT),
                 }, &look);
             }
             State::Pairing => {
@@ -2545,7 +2548,7 @@ impl App {
 
     fn fail(&mut self, text: &'static str) {
         // Before the phone is back, every attempt fails.
-        if self.retry.is_some() && text != NO_PAIR {
+        if self.retry.is_some() && text != NO_PAIR && text != UNPAIRED {
             return self.lose();
         }
         self.retry = None;
@@ -3616,7 +3619,13 @@ impl App {
             Act::Connect => self.start(),
             Act::Reconnect => {
                 self.end_session();
-                self.start();
+                if self.retry.is_some() {
+                    // It goes on by itself after this attempt, too.
+                    self.retry = Some(Retry { since: Instant::now(), at: None });
+                    self.begin();
+                } else {
+                    self.start();
+                }
             }
             Act::Disconnect => {
                 if self.record_guard(act) {

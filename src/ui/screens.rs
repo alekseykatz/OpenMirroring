@@ -7,14 +7,15 @@ use super::motion::{Entry, Touch};
 use super::paint::{Align, Colour, Painter, Rect, WHITE, rect, rgb, rgba};
 use crate::lang::tr;
 use crate::net::pair::{NAME, Stage};
+use crate::net::session::UNPAIRED;
 
 pub type Links = Vec<(Rect, Act)>;
 
 /// Which screen, with what is on it.
 pub enum Screen<'a> {
     Waiting,
-    /// `again`: the connection broke off and shall come back.
-    Connecting { name: &'a str, phase: f32, again: bool },
+    /// `again`: the connection broke off and shall come back. `silent`: the phone has not answered for a while.
+    Connecting { name: &'a str, phase: f32, again: bool, silent: bool },
     /// `since`: how long this stage has been there.
     Pairing { stage: &'a Stage, phase: f32, since: Entry },
     /// `code`: it is saved, so that the program can unlock the phone.
@@ -51,8 +52,13 @@ pub fn draw(p: &Painter, r: Rect, screen: &Screen, look: &Look) -> Links {
             detail: "Разблокируйте iPhone и подключите его к той же сети, что и компьютер.",
             first: Some(("Подключить", Act::Connect)), second: Some(("Создать пару", Act::Pair)), ..plain
         }),
-        Screen::Connecting { name, phase, again } => {
-            let links = message(p, r, look, if *again {
+        Screen::Connecting { name, phase, again, silent } => {
+            let links = message(p, r, look, if *silent {
+                Message {
+                    title: "iPhone не отвечает", detail: "Разблокируйте его и проверьте Wi-Fi. Программа и сама пробует дальше.",
+                    first: Some(("Подключиться заново", Act::Reconnect)), second: Some(("Отменить", Act::Disconnect)), ..plain
+                }
+            } else if *again {
                 Message { title: "Связь прервалась", detail: "Подключаюсь заново…", first: Some(("Отменить", Act::Disconnect)), ..plain }
             } else {
                 Message { title: name, detail: "Подключение…", ..plain }
@@ -74,6 +80,10 @@ pub fn draw(p: &Painter, r: Rect, screen: &Screen, look: &Look) -> Links {
             let (first, second) = if *code { (("Разблокировать", Act::Unlock), Some(again)) } else { (again, None) };
             message(p, r, look, Message { back: *back, symbol: Some(Icon::Lock), title, detail, first: Some(first), second })
         }
+        Screen::Failed { detail: UNPAIRED } => message(p, r, look, Message {
+            symbol: Some(Icon::Warning), title: "Пара удалена", detail: UNPAIRED,
+            first: Some(("Создать пару", Act::Pair)), second: Some(("Повторить", Act::Connect)), ..plain
+        }),
         Screen::Failed { detail } => message(p, r, look, Message {
             symbol: Some(Icon::Warning), title: "Не удалось подключиться", detail,
             first: Some(("Повторить", Act::Connect)), second: Some(("Создать пару", Act::Pair)), ..plain
